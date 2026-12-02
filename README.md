@@ -5,7 +5,7 @@ Windows amd64 desktop launcher for DeepSeek Harness running inside WSL2 Ubuntu.
 ## What it does
 
 - Starts `dsh-web.service` in WSL Ubuntu.
-- Waits until `http://127.0.0.1:3080/` responds (some HTTP status codes such as 401 are normal before login).
+- Waits until `http://127.0.0.1:5080/` responds (some HTTP status codes such as 401 are normal before login).
 - Reads the process launch token from the service journal and opens the authenticated URL automatically, so no token needs to be pasted manually.
 - Opens the DSH site directly in Microsoft Edge WebView2 (no Chrome process).
 - Native window frame with the app icon, so the page gets the full client area (same layout model as `chrome --app`).
@@ -20,7 +20,7 @@ Windows amd64 desktop launcher for DeepSeek Harness running inside WSL2 Ubuntu.
 This project expects WSL distro `Ubuntu` and this exact command:
 
 ```bash
-/root/n/bin/dsh --profile web --no-open --port 3080
+/root/n/bin/dsh --profile web --no-open --port 5080
 ```
 
 Enable systemd in WSL (`/etc/wsl.conf`):
@@ -45,7 +45,7 @@ User=root
 WorkingDirectory=/root
 Environment=HOME=/root
 Environment=PATH=/root/n/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/root/n/bin/dsh --profile web --no-open --port 3080
+ExecStart=/root/n/bin/dsh --profile web --no-open --port 5080
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGINT
@@ -58,7 +58,7 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable dsh-web.service
 sudo systemctl start dsh-web.service
-curl -I http://127.0.0.1:3080/
+curl -I http://127.0.0.1:5080/
 ```
 
 If systemd is not enabled, `wsl.exe --system`/`systemctl` won't work; enable systemd and run `wsl --shutdown` once from Windows.
@@ -77,6 +77,8 @@ In PowerShell, from this folder:
 go mod tidy
 go build -trimpath -ldflags="-s -w -H windowsgui" -o dist\dsh-launcher.exe .\cmd\dsh-launcher
 ```
+
+The EXE and window/taskbar icon come from `cmd/dsh-launcher/assets/dsh.ico` through the checked-in `cmd/dsh-launcher/rsrc_windows_amd64.syso`. After changing the ICO, run `make icon` (or `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/dsh-launcher/assets/dsh.ico -o cmd/dsh-launcher/rsrc_windows_amd64.syso`) to regenerate it.
 
 ## Build from WSL (cross-compile Windows amd64)
 
@@ -104,7 +106,9 @@ Note: dependency versions may require a newer Go toolchain than Ubuntu's default
 
 Edit `config.json` next to the EXE. The app creates a default config if missing. `start_with_windows` writes/removes the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry.
 
-`debug: true` enables WebView2 DevTools. Set false to disable DevTools. F12 / Ctrl+Shift+I are enabled when debug is true.
+The default endpoint is `http://127.0.0.1:5080/`. Keep `url` in sync with the port passed to `dsh` in the systemd unit (`--port 5080`).
+
+`debug: true` enables WebView2 DevTools (F12 / Ctrl+Shift+I); set false to disable them.
 
 ## Important notes / limitations
 
@@ -115,7 +119,7 @@ Edit `config.json` next to the EXE. The app creates a default config if missing.
 - DSH is served on localhost. Do not change the bind address to `0.0.0.0` unless you intend to expose the service to your LAN.
 - WebView2 profile data is stored under `%LOCALAPPDATA%\DSHLauncher\WebView2`.
 - Window placement restore is best-effort; Windows may reposition a window if saved coordinates are outside the current monitor layout.
-- WSL localhost forwarding must be enabled (default in modern WSL2). If `127.0.0.1:3080` is not reachable from Windows, inspect `wsl --status`, WSL networking mode, and the service logs.
+- WSL localhost forwarding must be enabled (default in modern WSL2). If `127.0.0.1:5080` is not reachable from Windows, inspect `wsl --status`, WSL networking mode, and the service logs.
 
 ## Keyboard shortcuts
 

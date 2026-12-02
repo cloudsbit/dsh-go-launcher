@@ -12,7 +12,7 @@ import (
 
 // DSH prints one line at startup, e.g.:
 //
-//	dsh web: http://127.0.0.1:3080/?token=<launch token>
+//	dsh web: http://127.0.0.1:5080/?token=<launch token>
 //
 // The token is a fresh per-process credential that is exchanged for a signed
 // browser cookie. We read it from the service journal so the launcher can do

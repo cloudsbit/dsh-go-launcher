@@ -3,7 +3,7 @@ package wsl
 import "testing"
 
 func TestParseLaunchURL(t *testing.T) {
-	journal := `Dec 02 11:39:48 host dsh[1]: dsh web: http://127.0.0.1:3080/?token=oldtoken
+	journal := `Dec 02 11:39:48 host dsh[1]: dsh web: http://127.0.0.1:5080/?token=oldtoken
 Dec 02 11:39:49 host dsh[1]: dsh web: https://example.com/app/?x=1&token=newtoken
 Dec 02 11:40:00 host dsh[1]: unrelated log line`
 	got, ok := parseLaunchURL(journal)
@@ -17,7 +17,7 @@ Dec 02 11:40:00 host dsh[1]: unrelated log line`
 }
 
 func TestParseLaunchURLRequiresToken(t *testing.T) {
-	journal := "dsh web: http://127.0.0.1:3080/\ndsh web: ftp://host/x?token=abc"
+	journal := "dsh web: http://127.0.0.1:5080/\ndsh web: ftp://host/x?token=abc"
 	if _, ok := parseLaunchURL(journal); ok {
 		t.Fatal("URL without a token, or with a non-http scheme, must be ignored")
 	}
