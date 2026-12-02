@@ -1,7 +1,7 @@
 {
   "wsl_distro": "Ubuntu",
   "service_name": "dsh-web.service",
-  "url": "http://127.0.0.1:3080/",
+  "url": "http://127.0.0.1:5080/",
   "startup_timeout_seconds": 120,
   "poll_interval_ms": 1500,
   "window": {

@@ -6,6 +6,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,8 +18,8 @@ import (
 	"dsh-go-launcher/internal/platform"
 	"dsh-go-launcher/internal/wsl"
 
-	webview2 "github.com/jchv/go-webview2"
 	"github.com/getlantern/systray"
+	webview2 "github.com/jchv/go-webview2"
 )
 
 //go:embed assets/dsh.ico
@@ -68,6 +69,21 @@ func main() {
 	}
 	logger.Printf("DSH is ready: %s", cfg.URL)
 
+	//Fetch the one-time launch URL from the service journal. DSH exchanges this
+	//token for a signed browser cookie on the first navigation, so the user does
+	//not have to paste the token manually. The URL (and its token) stays in
+	//memory only — it is never written to config.json or the log file.
+	entryURL := cfg.URL
+	if tokenURL, err := wsl.FetchLaunchURL(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
+		logger.Warnf("could not obtain launch token URL; opening the plain URL: %v", err)
+	} else {
+		entryURL = tokenURL
+		// Log only the origin; the query string carries the secret token.
+		if u, e := url.Parse(tokenURL); e == nil {
+			logger.Printf("obtained launch URL (token redacted): %s://%s", u.Scheme, u.Host)
+		}
+	}
+
 	// Signal handling runs on its own goroutine so Ctrl+C / SIGTERM can end the app.
 	go func() {
 		<-ctx.Done()
@@ -84,13 +100,14 @@ func main() {
 	_ = os.MkdirAll(webviewData, 0700)
 
 	wv := webview2.NewWithOptions(webview2.WebViewOptions{
-		Debug: cfg.Debug,
+		Debug:     cfg.Debug,
 		AutoFocus: true,
-		DataPath: webviewData,
+		DataPath:  webviewData,
 		WindowOptions: webview2.WindowOptions{
-			Title: "DeepSeek Harness",
-			Width: uint(cfg.Window.Width),
+			Title:  "DeepSeek Harness",
+			Width:  uint(cfg.Window.Width),
 			Height: uint(cfg.Window.Height),
+			IconId: 1, // embedded RT_GROUP_ICON from rsrc_windows_amd64.syso
 			Center: cfg.Window.X < 0 || cfg.Window.Y < 0,
 		},
 	})
@@ -100,31 +117,20 @@ func main() {
 	}
 
 	hwnd := uintptr(wv.Window())
-	platform.ApplyFrameless(hwnd)
+	platform.SetWindowIcon(hwnd, trayIcon)
+	platform.HookCloseToTray(hwnd, cfg.CloseToTray)
 	if cfg.Window.Remember && cfg.Window.X >= 0 && cfg.Window.Y >= 0 {
 		platform.RestoreWindow(hwnd, cfg.Window.X, cfg.Window.Y, cfg.Window.Width, cfg.Window.Height)
 	}
 	platform.AttachWindow(hwnd, logger)
 
-	_ = wv.Bind("dshMinimize", func() { platform.Minimize(hwnd) })
-	_ = wv.Bind("dshMaximize", func() { platform.ToggleMaximize(hwnd) })
-	_ = wv.Bind("dshClose", func() {
-		if cfg.CloseToTray {
-			platform.HideWindow(hwnd)
-		} else {
-			wv.Terminate()
-		}
-	})
-	_ = wv.Bind("dshDrag", func() { platform.BeginDrag(hwnd) })
-	_ = wv.Bind("dshFullscreen", func() bool { return platform.ToggleFullscreen(hwnd) })
-	_ = wv.Bind("dshExit", func() { exitApp(wv) })
+	wv.Navigate(entryURL)
+	logger.Printf("WebView2 navigating to launch URL (token redacted)")
 
-	wv.Init(platform.TitlebarInjection(cfg.Debug))
-	wv.Navigate(cfg.URL)
-	logger.Printf("WebView2 navigating to %s", cfg.URL)
-
-	// Keep a handle for tray callbacks.
-	platform.SetActiveWebView(wv, hwnd, cfg.URL, logger)
+	// Keep a handle for tray callbacks. activeURL is the token-bearing URL so
+	// tray "recheck" re-navigates with the one-time token if the cookie was not
+	// yet established; once authentication succeeds the browser stays logged in.
+	platform.SetActiveWebView(wv, hwnd, entryURL, logger)
 	wv.Run()
 
 	if cfg.Window.Remember {
@@ -138,13 +144,6 @@ func main() {
 	logger.Printf("DSH Launcher exiting")
 	wv.Destroy()
 	systray.Quit()
-}
-
-func exitApp(w webview2.WebView) {
-	// systray.Run owns its own goroutine; quit it before ending the message loop
-	// so no stale icon is left behind.
-	systray.Quit()
-	w.Terminate()
 }
 
 func onTrayReady(cfg config.Config, logger *platform.Logger) {

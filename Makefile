@@ -16,6 +16,8 @@ NAME := dsh-launcher
 PKG := ./cmd/$(NAME)
 DIST := dist
 EXE := $(DIST)/$(NAME)$(if $(filter windows,$(GOOS)),.exe,)
+ICON := cmd/$(NAME)/assets/dsh.ico
+SYSO := cmd/$(NAME)/rsrc_windows_amd64.syso
 
 ifeq ($(GOOS),windows)
 LDFLAGS := -s -w -H windowsgui
@@ -25,7 +27,7 @@ endif
 
 .DEFAULT_GOAL := all
 
-.PHONY: all check build windows cross tidy fmt vet test install-service clean help
+.PHONY: all check build windows cross tidy fmt vet test install-service icon clean help
 
 all: check build
 
@@ -67,6 +69,11 @@ test:
 install-service:
 	bash ./install-wsl-service.sh
 
+## Regenerate the Windows icon resource object (EXE icon) from the ICO.
+icon:
+	$(GO) run github.com/akavel/rsrc@v0.10.2 -ico $(ICON) -o $(SYSO)
+	@echo "Regenerated $(SYSO)"
+
 clean:
 	rm -rf $(DIST)
 
@@ -80,4 +87,5 @@ help:
 	@echo "  vet             go vet ./..."
 	@echo "  test            go test ./..."
 	@echo "  install-service install dsh-web.service (WSL, root)"
+	@echo "  icon            regenerate Windows icon resource ($(SYSO))"
 	@echo "  clean           remove $(DIST)/"

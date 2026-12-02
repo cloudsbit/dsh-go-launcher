@@ -29,7 +29,7 @@ type WindowConfig struct {
 func defaults() Config {
 	return Config{
 		WSLDistro: "Ubuntu", ServiceName: "dsh-web.service",
-		URL: "http://127.0.0.1:3080/", StartupTimeoutSeconds: 120,
+		URL: "http://127.0.0.1:5080/", StartupTimeoutSeconds: 120,
 		PollIntervalMS:   1500,
 		Window:           WindowConfig{Width: 1440, Height: 900, X: -1, Y: -1, Remember: true},
 		StartWithWindows: true, CloseToTray: true, Debug: true, LogLevel: "info",
@@ -63,7 +63,7 @@ func Load() (Config, string, error) {
 		c.ServiceName = "dsh-web.service"
 	}
 	if c.URL == "" {
-		c.URL = "http://127.0.0.1:3080/"
+		c.URL = "http://127.0.0.1:5080/"
 	}
 	if c.StartupTimeoutSeconds <= 0 {
 		c.StartupTimeoutSeconds = 120

@@ -5,11 +5,11 @@ Windows amd64 desktop launcher for DeepSeek Harness running inside WSL2 Ubuntu.
 ## What it does
 
 - Starts `dsh-web.service` in WSL Ubuntu.
-- Waits until `http://127.0.0.1:3080/` responds with HTTP 2xx/3xx.
+- Waits until `http://127.0.0.1:3080/` responds (some HTTP status codes such as 401 are normal before login).
+- Reads the process launch token from the service journal and opens the authenticated URL automatically, so no token needs to be pasted manually.
 - Opens the DSH site directly in Microsoft Edge WebView2 (no Chrome process).
-- Frameless window with injected custom titlebar.
-- Minimize, maximize/restore, close-to-tray.
-- F11 fullscreen; F12 or Ctrl+Shift+I opens WebView2 DevTools.
+- Native window frame with the app icon, so the page gets the full client area (same layout model as `chrome --app`).
+- Minimize, maximize/restore, close-to-tray (native window controls).
 - System tray: show/hide, recheck entry, exit (embedded tray icon).
 - Remembers window position and size.
 - Optional HKCU Run login startup.
@@ -114,15 +114,12 @@ Edit `config.json` next to the EXE. The app creates a default config if missing.
 - `close_to_tray` hides the window rather than terminating the process.
 - DSH is served on localhost. Do not change the bind address to `0.0.0.0` unless you intend to expose the service to your LAN.
 - WebView2 profile data is stored under `%LOCALAPPDATA%\DSHLauncher\WebView2`.
-- The custom titlebar is injected into the DSH page using WebView2 initialization script. If DSH uses a restrictive Content-Security-Policy that blocks inline styles/scripts, some titlebar behavior may be restricted. The DSH page itself is loaded as a top-level navigation, not an iframe.
 - Window placement restore is best-effort; Windows may reposition a window if saved coordinates are outside the current monitor layout.
 - WSL localhost forwarding must be enabled (default in modern WSL2). If `127.0.0.1:3080` is not reachable from Windows, inspect `wsl --status`, WSL networking mode, and the service logs.
 
 ## Keyboard shortcuts
 
-- F11: toggle fullscreen.
-- F12 or Ctrl+Shift+I: open DevTools (debug=true).
-- Esc: exit fullscreen.
+- Standard WebView2/Chromium shortcuts apply. `debug: true` keeps DevTools available.
 
 ## Troubleshooting
 
