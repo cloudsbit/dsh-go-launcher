@@ -1,0 +1,18 @@
+{
+  "wsl_distro": "Ubuntu",
+  "service_name": "dsh-web.service",
+  "url": "http://127.0.0.1:3080/",
+  "startup_timeout_seconds": 120,
+  "poll_interval_ms": 1500,
+  "window": {
+    "width": 1440,
+    "height": 900,
+    "x": -1,
+    "y": -1,
+    "remember": true
+  },
+  "start_with_windows": true,
+  "close_to_tray": true,
+  "debug": true,
+  "log_level": "info"
+}
