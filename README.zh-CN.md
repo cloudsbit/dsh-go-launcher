@@ -1,0 +1,183 @@
+# DSH Go 桌面启动器
+
+[English](README.md) | 简体中文
+
+面向运行在 WSL2 Ubuntu 中的 DeepSeek Harness 的 Windows amd64 桌面启动器。
+
+## 功能
+
+- 在 WSL Ubuntu 中启动 `dsh-web.service`。
+- 等待 `http://127.0.0.1:5080/` 可响应（登录前返回 401 等 HTTP 状态码属于正常情况）。
+- 从服务日志（journal）中读取一次性启动令牌，自动打开已认证的 URL，无需手动粘贴令牌。
+- 直接使用 Microsoft Edge WebView2 打开 DSH 站点（不会启动 Chrome 进程）。
+- 使用原生窗口边框和应用图标，页面占满整个客户区（与 `chrome --app` 的布局模型一致）。
+- 最小化、最大化/还原、关闭到托盘（使用原生窗口控件）。
+- 系统托盘：显示/隐藏、重新检查、退出（内嵌托盘图标）。
+- 记住窗口位置和大小。
+- 可选开机自启（写入 HKCU Run）。
+- 日志输出到 `%LOCALAPPDATA%\DSHLauncher\logs\launcher.log`。
+
+## WSL 服务配置
+
+本项目默认使用 WSL 发行版 `Ubuntu`，并期望服务使用以下命令启动：
+
+```bash
+/root/n/bin/dsh --profile web --no-open --port 5080
+```
+
+在 WSL 中启用 systemd（`/etc/wsl.conf`）：
+
+```ini
+[boot]
+systemd=true
+```
+
+然后在 WSL 中执行：
+
+```bash
+sudo tee /etc/systemd/system/dsh-web.service >/dev/null <<'EOF'
+[Unit]
+Description=DeepSeek Harness Web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+Environment=HOME=/root
+Environment=PATH=/root/n/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/root/n/bin/dsh --profile web --no-open --port 5080
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable dsh-web.service
+sudo systemctl start dsh-web.service
+curl -I http://127.0.0.1:5080/
+```
+
+如果未启用 systemd，则 `wsl.exe --system`/`systemctl` 无法工作；请先启用 systemd，并在 Windows 中执行一次 `wsl --shutdown`。
+
+## 在 Windows 上构建（推荐）
+
+安装：
+
+- Go 1.23+
+- Git
+- Microsoft Edge WebView2 Runtime（Evergreen）
+- 此项目为纯 Go 构建，不需要 Windows SDK。
+
+在 PowerShell 中，于项目目录执行：
+
+```powershell
+go mod tidy
+go build -trimpath -ldflags="-s -w -H windowsgui" -o dist\dsh-launcher.exe .\cmd\dsh-launcher
+```
+
+EXE 以及窗口/任务栏图标来自 `cmd/dsh-launcher/assets/dsh.ico`，通过已提交的 `cmd/dsh-launcher/rsrc_windows_amd64.syso` 嵌入。更换 ICO 后需要重新生成该资源文件，可执行 `make icon`（或 `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/dsh-launcher/assets/dsh.ico -o cmd/dsh-launcher/rsrc_windows_amd64.syso`）。
+
+## 从 WSL 构建（交叉编译 Windows amd64）
+
+本项目使用 Go 和 Windows 系统 API。构建方式：
+
+```bash
+sudo apt update
+sudo apt install -y golang-go
+go mod tidy
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
+  -trimpath -ldflags="-s -w -H windowsgui" \
+  -o dist/dsh-launcher.exe ./cmd/dsh-launcher
+```
+
+注意：依赖版本可能要求比 Ubuntu 默认软件包更新的 Go 工具链。如果是这样，请从 go.dev 安装 Go 1.23+。如果希望 EXE 能立即被 Windows 看到，建议在 `/mnt/c/...` 下的目录中构建。
+
+## Makefile 用法
+
+Makefile 提供了常用构建与维护目标。运行 `make help` 可以查看目标列表。
+
+| 目标 | 说明 | 示例 |
+| --- | --- | --- |
+| `all`（默认） | 依次执行 `check` 和 `build`，即校验工具链后按当前 `GOOS` 构建 | `make` 或 `make all` |
+| `check` | 检查 `go` 命令是否可用，不可用时报错退出 | `make check` |
+| `build` | 按当前 `GOOS`/`GOARCH` 构建到 `dist/`，可通过变量覆盖 | `make build`、`make GOOS=windows build` |
+| `windows` | 交叉编译 Windows amd64 GUI 可执行文件 `dist/dsh-launcher.exe`（WSL/Linux 下常用） | `make windows` |
+| `cross` | `windows` 的别名 | `make cross` |
+| `tidy` | 整理依赖，执行 `go mod tidy` | `make tidy` |
+| `fmt` | 格式化代码，执行 `go fmt ./...` | `make fmt` |
+| `vet` | 静态检查，执行 `go vet ./...`（按当前 `GOOS`/`GOARCH`） | `make vet` |
+| `test` | 运行测试，执行 `go test ./...` | `make test` |
+| `install-service` | 在 WSL 中以 root 运行 `install-wsl-service.sh`，安装 `dsh-web.service` | `sudo make install-service` |
+| `icon` | 从 `cmd/dsh-launcher/assets/dsh.ico` 重新生成 Windows 图标资源 `rsrc_windows_amd64.syso` | `make icon` |
+| `clean` | 删除构建产物目录 `dist/` | `make clean` |
+| `help` | 列出所有可用目标 | `make help` |
+
+可用变量：
+
+- `GO`：Go 可执行文件路径，默认 `go`，例如 `make GO=/usr/local/go/bin/go windows`。
+- `GOOS` / `GOARCH`：目标平台，默认 `GOOS` 为宿主平台、`GOARCH` 为 `amd64`。
+- `CGO_ENABLED`：默认 `0`。
+
+说明：本启动器仅支持 Windows（`cmd/dsh-launcher` 只包含 Windows 构建文件）。在 Linux/WSL 下请使用 `make windows`；直接执行默认的 `make` 会按宿主 `GOOS=linux` 构建并因没有可构建的 Go 文件而失败。
+
+常见流程示例：
+
+```bash
+make windows          # WSL/Linux 下交叉编译 dist/dsh-launcher.exe
+make test             # 运行测试
+make fmt vet          # 格式化并静态检查
+make icon             # 更换图标后重新生成资源
+sudo make install-service   # 在 WSL 内安装 systemd 服务
+make clean            # 清理 dist/
+```
+
+## 首次运行
+
+1. 运行 `dsh-launcher.exe`。
+2. 启动器会启动 WSL 和服务，然后等待 HTTP 端点就绪。
+3. 就绪后打开 WebView2 窗口。
+4. 默认情况下，点击关闭按钮会隐藏到托盘。可通过托盘菜单“退出”结束程序。
+
+## 配置
+
+编辑与 EXE 同目录的 `config.json`。如果文件不存在，程序会创建默认配置。`start_with_windows` 会写入/删除当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 项。
+
+默认端点为 `http://127.0.0.1:5080/`。请保持 `url` 与 systemd 服务中传给 `dsh` 的端口（`--port 5080`）一致。
+
+`debug: true` 会启用 WebView2 DevTools（F12 / Ctrl+Shift+I）；设为 `false` 可禁用。
+
+## 重要说明 / 限制
+
+- 这是源代码项目，不是预编译、也尚未在 Windows 上完整测试的二进制文件，需要你在自己的 Windows 机器上构建和测试。
+- 必须安装 WebView2 Evergreen Runtime。Windows 11 通常已内置，否则请安装 Microsoft 的 Evergreen Runtime。
+- 程序会启动 systemd 服务，但桌面窗口退出时有意不停止该服务，以便其他客户端继续访问 DSH。
+- `close_to_tray` 为真时，关闭窗口只是隐藏，不会结束进程。
+- DSH 仅在 localhost 提供服务。除非确实需要将服务暴露到局域网，否则不要将监听地址改为 `0.0.0.0`。
+- WebView2 的配置数据存放在 `%LOCALAPPDATA%\DSHLauncher\WebView2`。
+- 窗口位置恢复是尽力而为的；如果保存的坐标超出当前显示器范围，Windows 可能会重新定位窗口。
+- 必须启用 WSL localhost 转发（现代 WSL2 默认开启）。如果 Windows 中无法访问 `127.0.0.1:5080`，请检查 `wsl --status`、WSL 网络模式和服务日志。
+
+## 键盘快捷键
+
+- 适用 WebView2/Chromium 的标准快捷键。`debug: true` 时 DevTools 可用。
+
+## 故障排查
+
+WSL 服务：
+
+```powershell
+wsl.exe -d Ubuntu -u root -- systemctl status dsh-web.service
+wsl.exe -d Ubuntu -u root -- journalctl -u dsh-web.service -n 100 --no-pager
+```
+
+日志：
+
+```powershell
+notepad "$env:LOCALAPPDATA\DSHLauncher\logs\launcher.log"
+```

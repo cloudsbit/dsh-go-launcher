@@ -1,5 +1,7 @@
 # DSH Go Desktop Launcher
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 Windows amd64 desktop launcher for DeepSeek Harness running inside WSL2 Ubuntu.
 
 ## What it does
