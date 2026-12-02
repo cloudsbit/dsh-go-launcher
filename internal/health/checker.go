@@ -3,14 +3,22 @@ package health
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"time"
 )
 
+// WaitReady blocks until url responds with any HTTP response, or ctx expires.
+//
+// The launcher only needs to know that the DSH server is listening and serving
+// requests; it must not require a successful (2xx/3xx) status. DSH protects its
+// root path and returns 401 when no session is authenticated — that is a healthy,
+// expected response and the WebView handles the login. Treating 401/403/etc. as
+// failures made the launcher time out even though the service was fully up.
 func WaitReady(ctx context.Context, url string, interval time.Duration) error {
 	client := &http.Client{
-		Timeout: 4 * time.Second,
+		Timeout: 10 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 8 {
 				return http.ErrUseLastResponse
@@ -26,14 +34,14 @@ func WaitReady(ctx context.Context, url string, interval time.Duration) error {
 		if err == nil {
 			resp, e := client.Do(req)
 			if e == nil {
+				// Drain and close so the connection can be reused.
+				_, _ = io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
-				if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-					return nil
-				}
-				lastErr = fmt.Errorf("HTTP status %d", resp.StatusCode)
-			} else {
-				lastErr = e
+				// Any HTTP status means the server is up. DSH returns 401 on "/"
+				// before login, which is normal — the WebView deals with auth.
+				return nil
 			}
+			lastErr = e
 		} else {
 			lastErr = err
 		}
