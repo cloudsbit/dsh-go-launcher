@@ -12,7 +12,9 @@ func WaitReady(ctx context.Context, url string, interval time.Duration) error {
 	client := &http.Client{
 		Timeout: 4 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 8 { return http.ErrUseLastResponse }
+			if len(via) >= 8 {
+				return http.ErrUseLastResponse
+			}
 			return nil
 		},
 	}
@@ -37,7 +39,9 @@ func WaitReady(ctx context.Context, url string, interval time.Duration) error {
 		}
 		select {
 		case <-ctx.Done():
-			if lastErr == nil { lastErr = ctx.Err() }
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
 			return fmt.Errorf("DSH not ready: %w", lastErr)
 		case <-ticker.C:
 		}
@@ -46,7 +50,9 @@ func WaitReady(ctx context.Context, url string, interval time.Duration) error {
 
 func PortReachable(host string, timeout time.Duration) bool {
 	c, err := net.DialTimeout("tcp", host, timeout)
-	if err != nil { return false }
+	if err != nil {
+		return false
+	}
 	_ = c.Close()
 	return true
 }

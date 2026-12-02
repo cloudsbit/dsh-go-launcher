@@ -7,85 +7,92 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
+	"strings"
 	"sync"
-	"syscall"
 	"unsafe"
 
-	"dsh-go-launcher/internal/config"
 	webview2 "github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 var (
-	user32 = windows.NewLazySystemDLL("user32.dll")
-	procGetWindowLongPtr = user32.NewProc("GetWindowLongPtrW")
-	procSetWindowLongPtr = user32.NewProc("SetWindowLongPtrW")
-	procSetWindowPos = user32.NewProc("SetWindowPos")
-	procShowWindow = user32.NewProc("ShowWindow")
-	procIsZoomed = user32.NewProc("IsZoomed")
-	procReleaseCapture = user32.NewProc("ReleaseCapture")
-	procSendMessage = user32.NewProc("SendMessageW")
-	procGetWindowRect = user32.NewProc("GetWindowRect")
-	procMessageBox = user32.NewProc("MessageBoxW")
-	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
+	user32                 = windows.NewLazySystemDLL("user32.dll")
+	procGetWindowLongPtr   = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtr   = user32.NewProc("SetWindowLongPtrW")
+	procSetWindowPos       = user32.NewProc("SetWindowPos")
+	procShowWindow         = user32.NewProc("ShowWindow")
+	procIsZoomed           = user32.NewProc("IsZoomed")
+	procReleaseCapture     = user32.NewProc("ReleaseCapture")
+	procSendMessage        = user32.NewProc("SendMessageW")
+	procGetWindowRect      = user32.NewProc("GetWindowRect")
+	procMessageBox         = user32.NewProc("MessageBoxW")
+	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
 	procGetWindowPlacement = user32.NewProc("GetWindowPlacement")
 	procSetWindowPlacement = user32.NewProc("SetWindowPlacement")
-	activeMu sync.RWMutex
-	activeView webview2.WebView
-	activeHWND uintptr
-	activeLog *log.Logger
-	fullscreen bool
-	savedPlacement windowPlacement
+	activeMu               sync.RWMutex
+	activeView             webview2.WebView
+	activeHWND             uintptr
+	activeLog              *Logger
+	activeURL              string
+	fullscreen             bool
+	savedPlacement         windowPlacement
 )
 
 const (
-	gwlStyle = -16
-	wsCaption = 0x00C00000
-	wsThickFrame = 0x00040000
-	wsMinimizeBox = 0x00020000
-	wsMaximizeBox = 0x00010000
-	wsSysMenu = 0x00080000
+	gwlStyle        = ^uint32(15) // -16 as GWL_STYLE (0xFFFFFFF0)
+	wsCaption       = 0x00C00000
+	wsThickFrame    = 0x00040000
+	wsMinimizeBox   = 0x00020000
+	wsMaximizeBox   = 0x00010000
+	wsSysMenu       = 0x00080000
 	swpFrameChanged = 0x0020
-	swpNoMove = 0x0002
-	swpNoSize = 0x0001
-	swpNoZOrder = 0x0004
-	swpNoActivate = 0x0010
-	swHide = 0
-	swShow = 5
-	swMinimize = 6
-	swRestore = 9
+	swpNoMove       = 0x0002
+	swpNoSize       = 0x0001
+	swpNoZOrder     = 0x0004
+	swpNoActivate   = 0x0010
+	swHide          = 0
+	swShow          = 5
+	swMinimize      = 6
+	swRestore       = 9
 	wmNCLButtonDown = 0x00A1
-	htCaption = 2
+	htCaption       = 2
 )
 
 func ApplyFrameless(hwnd uintptr) {
-	style, _, _ := procGetWindowLongPtr.Call(hwnd, uintptr(uint32(0xfffffff0)))
+	styleIndex := uintptr(uint32(gwlStyle))
+	style, _, _ := procGetWindowLongPtr.Call(hwnd, styleIndex)
 	newStyle := (style &^ wsCaption) | wsThickFrame | wsMinimizeBox | wsMaximizeBox | wsSysMenu
-	procSetWindowLongPtr.Call(hwnd, uintptr(uint32(0xfffffff0)), newStyle)
+	procSetWindowLongPtr.Call(hwnd, styleIndex, newStyle)
 	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 }
 
-func AttachWindow(hwnd uintptr, cfg config.Config, logger *log.Logger) {
+func AttachWindow(hwnd uintptr, logger *Logger) {
 	activeMu.Lock()
 	activeHWND, activeLog = hwnd, logger
 	activeMu.Unlock()
 }
 
-func SetActiveWebView(w webview2.WebView, hwnd uintptr, logger *log.Logger) {
+func SetActiveWebView(w webview2.WebView, hwnd uintptr, url string, logger *Logger) {
 	activeMu.Lock()
-	activeView, activeHWND, activeLog = w, hwnd, logger
+	activeView, activeHWND, activeLog, activeURL = w, hwnd, logger, url
 	activeMu.Unlock()
 }
 
-func Minimize(hwnd uintptr) { procShowWindow.Call(hwnd, swMinimize) }
+func Minimize(hwnd uintptr)   { procShowWindow.Call(hwnd, swMinimize) }
 func HideWindow(hwnd uintptr) { procShowWindow.Call(hwnd, swHide) }
-func ShowWindow(hwnd uintptr) { procShowWindow.Call(hwnd, swShow); procShowWindow.Call(hwnd, swRestore) }
+func ShowWindow(hwnd uintptr) {
+	procShowWindow.Call(hwnd, swShow)
+	procShowWindow.Call(hwnd, swRestore)
+}
 
 func ToggleMaximize(hwnd uintptr) {
 	zoomed, _, _ := procIsZoomed.Call(hwnd)
-	if zoomed != 0 { procShowWindow.Call(hwnd, swRestore) } else { procShowWindow.Call(hwnd, 3) }
+	if zoomed != 0 {
+		procShowWindow.Call(hwnd, swRestore)
+	} else {
+		procShowWindow.Call(hwnd, 3)
+	}
 }
 
 func BeginDrag(hwnd uintptr) {
@@ -93,15 +100,15 @@ func BeginDrag(hwnd uintptr) {
 	procSendMessage.Call(hwnd, wmNCLButtonDown, htCaption, 0)
 }
 
-type point struct { X, Y int32 }
-type rectNative struct { Left, Top, Right, Bottom int32 }
+type point struct{ X, Y int32 }
+type rectNative struct{ Left, Top, Right, Bottom int32 }
 type windowPlacement struct {
-    Length uint32
-    Flags uint32
-    ShowCmd uint32
-    MinPosition point
-    MaxPosition point
-    NormalPosition rectNative
+	Length         uint32
+	Flags          uint32
+	ShowCmd        uint32
+	MinPosition    point
+	MaxPosition    point
+	NormalPosition rectNative
 }
 
 func ToggleFullscreen(hwnd uintptr) bool {
@@ -109,7 +116,7 @@ func ToggleFullscreen(hwnd uintptr) bool {
 		savedPlacement = windowPlacement{Length: uint32(unsafe.Sizeof(windowPlacement{}))}
 		procGetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&savedPlacement)))
 		// Remove frame and maximize to the monitor work area.
-		procSetWindowLongPtr.Call(hwnd, uintptr(uint32(0xfffffff0)), wsThickFrame|wsMinimizeBox|wsMaximizeBox|wsSysMenu)
+		procSetWindowLongPtr.Call(hwnd, uintptr(uint32(gwlStyle)), wsThickFrame|wsMinimizeBox|wsMaximizeBox|wsSysMenu)
 		procShowWindow.Call(hwnd, 3)
 		fullscreen = true
 	} else {
@@ -121,12 +128,15 @@ func ToggleFullscreen(hwnd uintptr) bool {
 	return fullscreen
 }
 
-type rect struct { Left, Top, Right, Bottom int32 }
+type rect struct{ Left, Top, Right, Bottom int32 }
+
 func GetWindowRect(hwnd uintptr) (int, int, int, int, bool) {
 	var r rect
 	ret, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
-	if ret == 0 { return 0, 0, 0, 0, false }
-	return int(r.Left), int(r.Top), int(r.Right-r.Left), int(r.Bottom-r.Top), true
+	if ret == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return int(r.Left), int(r.Top), int(r.Right - r.Left), int(r.Bottom - r.Top), true
 }
 
 func RestoreWindow(hwnd uintptr, x, y, width, height int) {
@@ -134,12 +144,34 @@ func RestoreWindow(hwnd uintptr, x, y, width, height int) {
 }
 
 func ShowActiveWindow() {
-	activeMu.RLock(); hwnd := activeHWND; activeMu.RUnlock()
-	if hwnd != 0 { ShowWindow(hwnd) }
+	activeMu.RLock()
+	hwnd := activeHWND
+	activeMu.RUnlock()
+	if hwnd != 0 {
+		ShowWindow(hwnd)
+	}
 }
 func ExitActiveApp() {
-	activeMu.RLock(); w := activeView; activeMu.RUnlock()
-	if w != nil { w.Dispatch(func() { w.Terminate() }) }
+	activeMu.RLock()
+	w := activeView
+	activeMu.RUnlock()
+	if w != nil {
+		w.Dispatch(func() { w.Terminate() })
+	}
+}
+
+// NavigateActive reloads the launcher's current entry point on the UI thread.
+// It is used by the tray "recheck" action after the service becomes healthy again.
+func NavigateActive(url string) {
+	activeMu.RLock()
+	w, current := activeView, activeURL
+	activeMu.RUnlock()
+	if url == "" {
+		url = current
+	}
+	if w != nil && url != "" {
+		w.Dispatch(func() { w.Navigate(url) })
+	}
 }
 
 func MessageBox(title, message string) {
@@ -148,16 +180,79 @@ func MessageBox(title, message string) {
 	procMessageBox.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), 0x10)
 }
 
-type Logger struct { *log.Logger; file *os.File }
-func NewLogger() (*Logger, error) {
-	base, err := os.UserConfigDir(); if err != nil { return nil, err }
-	dir := filepath.Join(base, "DSHLauncher", "logs")
-	if err := os.MkdirAll(dir, 0700); err != nil { return nil, err }
-	f, err := os.OpenFile(filepath.Join(dir, "launcher.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil { return nil, err }
-	return &Logger{Logger: log.New(f, "[DSH] ", log.LstdFlags|log.Lmicroseconds), file: f}, nil
+type logLevel int
+
+const (
+	levelDebug logLevel = iota
+	levelInfo
+	levelWarn
+	levelError
+)
+
+func parseLogLevel(s string) logLevel {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug", "trace":
+		return levelDebug
+	case "warn", "warning":
+		return levelWarn
+	case "error":
+		return levelError
+	default:
+		return levelInfo
+	}
 }
-func (l *Logger) Close() { if l.file != nil { _ = l.file.Close() } }
+
+type Logger struct {
+	*log.Logger
+	file  *os.File
+	level logLevel
+}
+
+func NewLogger(levelName string) (*Logger, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(base, "DSHLauncher", "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "launcher.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	return &Logger{
+		Logger: log.New(f, "[DSH] ", log.LstdFlags|log.Lmicroseconds),
+		file:   f,
+		level:  parseLogLevel(levelName),
+	}, nil
+}
+func (l *Logger) Close() {
+	if l.file != nil {
+		_ = l.file.Close()
+	}
+}
+
+func (l *Logger) Printf(format string, v ...any) {
+	if l.level <= levelInfo {
+		l.Logger.Printf(format, v...)
+	}
+}
+func (l *Logger) Debugf(format string, v ...any) {
+	if l.level <= levelDebug {
+		l.Logger.Printf("[DEBUG] "+format, v...)
+	}
+}
+func (l *Logger) Warnf(format string, v ...any) {
+	if l.level <= levelWarn {
+		l.Logger.Printf("[WARN] "+format, v...)
+	}
+}
+func (l *Logger) Errorf(format string, v ...any) {
+	if l.level <= levelError {
+		l.Logger.Printf("[ERROR] "+format, v...)
+	}
+}
 func LogPath() string {
 	base, _ := os.UserConfigDir()
 	return filepath.Join(base, "DSHLauncher", "logs", "launcher.log")
@@ -165,11 +260,21 @@ func LogPath() string {
 
 func SetAutoStart(enable bool) error {
 	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE|registry.QUERY_VALUE)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer key.Close()
 	name := "DSHLauncher"
-	if !enable { return key.DeleteValue(name) }
-	exe, err := os.Executable(); if err != nil { return err }
+	if !enable {
+		if err := key.DeleteValue(name); err != nil && err != registry.ErrNotExist {
+			return err
+		}
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
 	// Quote executable path for paths containing spaces.
 	value := fmt.Sprintf(`"%s"`, exe)
 	return key.SetStringValue(name, value)
@@ -177,7 +282,9 @@ func SetAutoStart(enable bool) error {
 
 func TitlebarInjection(debug bool) string {
 	devtools := "e.preventDefault();"
-	if debug { devtools = "/* WebView2 handles F12 / Ctrl+Shift+I when DevTools are enabled. */" }
+	if debug {
+		devtools = "/* WebView2 handles F12 / Ctrl+Shift+I when DevTools are enabled. */"
+	}
 	return `(function(){
 const add=()=>{if(document.getElementById('__dsh_shell_bar'))return;
 const s=document.createElement('style');
@@ -200,6 +307,3 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 new MutationObserver(()=>{if(!document.getElementById('__dsh_shell_bar'))add()}).observe(document.documentElement,{childList:true,subtree:true});
 })();`
 }
-
-var _ = runtime.GOARCH
-var _ = syscall.Errno(0)

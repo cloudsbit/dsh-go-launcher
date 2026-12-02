@@ -30,7 +30,7 @@ func main() {
 		platform.MessageBox("DSH Launcher", "读取配置失败: "+err.Error())
 		os.Exit(1)
 	}
-	logger, err := platform.NewLogger()
+	logger, err := platform.NewLogger(cfg.LogLevel)
 	if err != nil {
 		platform.MessageBox("DSH Launcher", "初始化日志失败: "+err.Error())
 		os.Exit(1)
@@ -68,8 +68,15 @@ func main() {
 	}
 	logger.Printf("DSH is ready: %s", cfg.URL)
 
+	// Signal handling runs on its own goroutine so Ctrl+C / SIGTERM can end the app.
+	go func() {
+		<-ctx.Done()
+		logger.Printf("shutdown signal received")
+		platform.ExitActiveApp()
+	}()
+
 	// Systray runs its own message loop. The WebView2 window is created on main goroutine.
-	go systray.Run(func() { onTrayReady(logger) }, func() {})
+	go systray.Run(func() { onTrayReady(cfg, logger) }, func() {})
 	time.Sleep(250 * time.Millisecond)
 
 	dataDir, _ := os.UserConfigDir()
@@ -97,7 +104,7 @@ func main() {
 	if cfg.Window.Remember && cfg.Window.X >= 0 && cfg.Window.Y >= 0 {
 		platform.RestoreWindow(hwnd, cfg.Window.X, cfg.Window.Y, cfg.Window.Width, cfg.Window.Height)
 	}
-	platform.AttachWindow(hwnd, cfg, logger)
+	platform.AttachWindow(hwnd, logger)
 
 	_ = wv.Bind("dshMinimize", func() { platform.Minimize(hwnd) })
 	_ = wv.Bind("dshMaximize", func() { platform.ToggleMaximize(hwnd) })
@@ -110,14 +117,14 @@ func main() {
 	})
 	_ = wv.Bind("dshDrag", func() { platform.BeginDrag(hwnd) })
 	_ = wv.Bind("dshFullscreen", func() bool { return platform.ToggleFullscreen(hwnd) })
-	_ = wv.Bind("dshExit", func() { wv.Terminate() })
+	_ = wv.Bind("dshExit", func() { exitApp(wv) })
 
 	wv.Init(platform.TitlebarInjection(cfg.Debug))
 	wv.Navigate(cfg.URL)
 	logger.Printf("WebView2 navigating to %s", cfg.URL)
 
 	// Keep a handle for tray callbacks.
-	platform.SetActiveWebView(wv, hwnd, logger)
+	platform.SetActiveWebView(wv, hwnd, cfg.URL, logger)
 	wv.Run()
 
 	if cfg.Window.Remember {
@@ -133,11 +140,19 @@ func main() {
 	systray.Quit()
 }
 
-func onTrayReady(logger interface{ Printf(string, ...any) }) {
-	systray.SetTitle("DSH")
+func exitApp(w webview2.WebView) {
+	// systray.Run owns its own goroutine; quit it before ending the message loop
+	// so no stale icon is left behind.
+	systray.Quit()
+	w.Terminate()
+}
+
+func onTrayReady(cfg config.Config, logger *platform.Logger) {
+	systray.SetIcon(trayIcon)
+	systray.SetTitle("DSH Launcher")
 	systray.SetTooltip("DeepSeek Harness Launcher")
 	show := systray.AddMenuItem("显示 DSH", "显示 DSH 窗口")
-	restart := systray.AddMenuItem("显示启动器", "显示 DSH 窗口")
+	recheck := systray.AddMenuItem("重新检查服务", "重新打开 DSH 页面以检查服务状态")
 	systray.AddSeparator()
 	exit := systray.AddMenuItem("退出", "退出启动器")
 	go func() {
@@ -145,11 +160,22 @@ func onTrayReady(logger interface{ Printf(string, ...any) }) {
 			select {
 			case <-show.ClickedCh:
 				platform.ShowActiveWindow()
-			case <-restart.ClickedCh:
+			case <-recheck.ClickedCh:
 				logger.Printf("tray requested service status check")
-				platform.ShowActiveWindow()
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				if err := wsl.StartService(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
+					logger.Warnf("tray recheck: service not healthy: %v", err)
+					platform.MessageBox("DSH Launcher", "DSH 服务未就绪。\n\n"+err.Error())
+				} else if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
+					logger.Warnf("tray recheck: health check failed: %v", err)
+					platform.MessageBox("DSH Launcher", "DSH Web 仍未就绪。\n\n"+err.Error())
+				} else {
+					logger.Printf("tray recheck: service healthy, reloading")
+					platform.NavigateActive("")
+				}
+				cancel()
 			case <-exit.ClickedCh:
-				systray.Quit()
+				logger.Printf("tray requested exit")
 				platform.ExitActiveApp()
 				return
 			}
