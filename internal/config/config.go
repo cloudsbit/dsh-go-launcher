@@ -6,6 +6,11 @@ import (
 	"path/filepath"
 )
 
+// Config is the launcher's on-disk configuration.
+//
+// SyncTitleBarTheme makes the native window frame follow the page's resolved
+// colour scheme. Load starts from defaults(), so a config.json written by an
+// older version (key absent) keeps the feature enabled.
 type Config struct {
 	WSLDistro             string       `json:"wsl_distro"`
 	ServiceName           string       `json:"service_name"`
@@ -15,6 +20,7 @@ type Config struct {
 	Window                WindowConfig `json:"window"`
 	StartWithWindows      bool         `json:"start_with_windows"`
 	CloseToTray           bool         `json:"close_to_tray"`
+	SyncTitleBarTheme     bool         `json:"sync_titlebar_theme"`
 	Debug                 bool         `json:"debug"`
 	LogLevel              string       `json:"log_level"`
 }
@@ -32,7 +38,7 @@ func defaults() Config {
 		URL: "http://127.0.0.1:5080/", StartupTimeoutSeconds: 120,
 		PollIntervalMS:   1500,
 		Window:           WindowConfig{Width: 1440, Height: 900, X: -1, Y: -1, Remember: true},
-		StartWithWindows: true, CloseToTray: true, Debug: true, LogLevel: "info",
+		StartWithWindows: true, CloseToTray: true, SyncTitleBarTheme: true, Debug: true, LogLevel: "info",
 	}
 }
 

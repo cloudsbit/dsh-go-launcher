@@ -11,6 +11,7 @@
 - 从服务日志（journal）中读取一次性启动令牌，自动打开已认证的 URL，无需手动粘贴令牌。
 - 直接使用 Microsoft Edge WebView2 打开 DSH 站点（不会启动 Chrome 进程）。
 - 使用原生窗口边框和应用图标，页面占满整个客户区（与 `chrome --app` 的布局模型一致）。
+- 原生标题栏跟随页面配色（深色主题时同步为深色标题栏）。
 - 最小化、最大化/还原、关闭到托盘（使用原生窗口控件）。
 - 系统托盘：显示/隐藏、重新检查、退出（内嵌托盘图标）。
 - 记住窗口位置和大小。
@@ -77,8 +78,15 @@ curl -I http://127.0.0.1:5080/
 在 PowerShell 中，于项目目录执行：
 
 ```powershell
+.\build.ps1
+```
+
+该脚本会整理依赖、构建 `dist\dsh-launcher.exe`，并对产物调用 `Unblock-File` 清除 Mark-of-the-Web（Zone.Identifier），使 exe 默认就是"已解除锁定"状态，不会每次运行都弹出 SmartScreen 警告或要求勾选"解除锁定"。等价的手动步骤：
+
+```powershell
 go mod tidy
 go build -trimpath -ldflags="-s -w -H windowsgui" -o dist\dsh-launcher.exe .\cmd\dsh-launcher
+Unblock-File -LiteralPath dist\dsh-launcher.exe
 ```
 
 EXE 以及窗口/任务栏图标来自 `cmd/dsh-launcher/assets/dsh.ico`，通过已提交的 `cmd/dsh-launcher/rsrc_windows_amd64.syso` 嵌入。更换 ICO 后需要重新生成该资源文件，可执行 `make icon`（或 `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/dsh-launcher/assets/dsh.ico -o cmd/dsh-launcher/rsrc_windows_amd64.syso`）。
@@ -90,13 +98,21 @@ EXE 以及窗口/任务栏图标来自 `cmd/dsh-launcher/assets/dsh.ico`，通�
 ```bash
 sudo apt update
 sudo apt install -y golang-go
+make windows
+```
+
+`make windows`（或 `make build GOOS=windows`）会交叉编译 exe，然后执行 `unblock` 步骤清除产物的 Windows Mark-of-the-Web（Zone.Identifier），使 exe 移到 Windows 后默认就是"已解除锁定"状态。等价的手动步骤：
+
+```bash
 go mod tidy
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
   -trimpath -ldflags="-s -w -H windowsgui" \
   -o dist/dsh-launcher.exe ./cmd/dsh-launcher
+# 在 Windows 可见路径（如 /mnt/c/...）下清除备用数据流：
+setfattr -x user.Zone.Identifier dist/dsh-launcher.exe 2>/dev/null || true
 ```
 
-注意：依赖版本可能要求比 Ubuntu 默认软件包更新的 Go 工具链。如果是这样，请从 go.dev 安装 Go 1.23+。如果希望 EXE 能立即被 Windows 看到，建议在 `/mnt/c/...` 下的目录中构建。
+注意：依赖版本可能要求比 Ubuntu 默认软件包更新的 Go 工具链。如果是这样，请从 go.dev 安装 Go 1.23+。如果希望 EXE 能立即被 Windows 看到，建议在 `/mnt/c/...` 下的目录中构建。如果你通过邮件、浏览器下载等会重新写入 Mark-of-the-Web 的方式传输 exe，在 Windows 上仍需要手动解除一次锁定。
 
 ## Makefile 用法
 
@@ -152,12 +168,15 @@ make clean            # 清理 dist/
 
 `debug: true` 会启用 WebView2 DevTools（F12 / Ctrl+Shift+I）；设为 `false` 可禁用。
 
+`sync_titlebar_theme: true`（默认）让原生窗口边框跟随 DSH 实际渲染的配色：启动器在 document-start 阶段注入脚本，监听 `body[data-ds-dark-theme]` 与 `html[data-ds-theme-source]`，然后调用 `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`。因此即使 Windows 本身处于浅色模式，深色的 DSH 页面也会得到深色标题栏；在 DSH 设置里切换外观时，标题栏会立刻重绘。页面启动前，边框先按 Windows 应用主题着色，避免出现白色闪屏。设为 `false` 则标题栏完全交给 Windows 决定。
+
 ## 重要说明 / 限制
 
 - 这是源代码项目，不是预编译、也尚未在 Windows 上完整测试的二进制文件，需要你在自己的 Windows 机器上构建和测试。
 - 必须安装 WebView2 Evergreen Runtime。Windows 11 通常已内置，否则请安装 Microsoft 的 Evergreen Runtime。
 - 程序会启动 systemd 服务，但桌面窗口退出时有意不停止该服务，以便其他客户端继续访问 DSH。
 - `close_to_tray` 为真时，关闭窗口只是隐藏，不会结束进程。
+- `sync_titlebar_theme` 需要 Windows 10 1809 及以上；更早的系统上标题栏会保持浅色。
 - DSH 仅在 localhost 提供服务。除非确实需要将服务暴露到局域网，否则不要将监听地址改为 `0.0.0.0`。
 - WebView2 的配置数据存放在 `%LOCALAPPDATA%\DSHLauncher\WebView2`。
 - 窗口位置恢复是尽力而为的；如果保存的坐标超出当前显示器范围，Windows 可能会重新定位窗口。

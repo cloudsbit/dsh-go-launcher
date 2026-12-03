@@ -13,6 +13,7 @@
   },
   "start_with_windows": true,
   "close_to_tray": true,
+  "sync_titlebar_theme": true,
   "debug": true,
   "log_level": "info"
 }

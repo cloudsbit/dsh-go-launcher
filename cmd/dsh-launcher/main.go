@@ -25,6 +25,59 @@ import (
 //go:embed assets/dsh.ico
 var trayIcon []byte
 
+// titleBarThemeScript runs at document-start in the WebView2 page and mirrors
+// the web app's resolved colour scheme into the native window frame. DSH owns
+// the palette (`body[data-ds-dark-theme]`, published from the Host-backed
+// preference) and publishes the preference on `html[data-ds-theme-source]`, so
+// the launcher follows the page instead of guessing from the OS. Before the
+// boot script has run, the renderer's `prefers-color-scheme` (which WebView2
+// derives from the Windows app theme) is the best available answer.
+const titleBarThemeScript = `(() => {
+  // Only the top document owns the window frame; an embedded frame with a
+  // different palette must not repaint the caption bar.
+  try {
+    if (window.top !== window) return
+  } catch (_) {
+    return
+  }
+  const DARK = 'data-ds-dark-theme'
+  const SOURCE = 'data-ds-theme-source'
+  const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : undefined
+  let last
+  const current = () => {
+    const body = document.body
+    if (body && body.hasAttribute(DARK)) return true
+    const root = document.documentElement
+    if (root) {
+      const source = root.getAttribute(SOURCE)
+      if (source === 'dark') return true
+      if (source === 'light') return false
+    }
+    return media !== undefined && media.matches
+  }
+  const sync = () => {
+    const dark = current()
+    if (dark === last) return
+    // Bind() installs window.dshTitleBarDark before this script runs; if the
+    // bridge is missing, leave last untouched so the next mutation retries.
+    if (typeof window.dshTitleBarDark !== 'function') return
+    try {
+      window.dshTitleBarDark(dark)
+    } catch (_) {}
+    last = dark
+  }
+  new MutationObserver(sync).observe(document, {
+    attributes: true,
+    attributeFilter: [DARK, SOURCE],
+    childList: true,
+    subtree: true,
+  })
+  if (media !== undefined && typeof media.addEventListener === 'function') {
+    media.addEventListener('change', sync)
+  }
+  sync()
+})()`
+
 func main() {
 	cfg, cfgPath, err := config.Load()
 	if err != nil {
@@ -118,7 +171,20 @@ func main() {
 
 	hwnd := uintptr(wv.Window())
 	platform.SetWindowIcon(hwnd, trayIcon)
-	platform.HookCloseToTray(hwnd, cfg.CloseToTray)
+	platform.HookCloseToTray(hwnd, cfg.CloseToTray, cfg.SyncTitleBarTheme)
+	if cfg.SyncTitleBarTheme {
+		// Paint the frame from the Windows app theme before the page loads so
+		// a dark desktop never flashes a white caption bar. The page then
+		// reports its own resolved scheme and takes over.
+		platform.ApplySystemTitleBarTheme(hwnd)
+		if err := wv.Bind("dshTitleBarDark", func(dark bool) {
+			platform.SetTitleBarDark(hwnd, dark)
+		}); err != nil {
+			logger.Warnf("could not bind title bar theme bridge: %v", err)
+		} else {
+			wv.Init(titleBarThemeScript)
+		}
+	}
 	if cfg.Window.Remember && cfg.Window.X >= 0 && cfg.Window.Y >= 0 {
 		platform.RestoreWindow(hwnd, cfg.Window.X, cfg.Window.Y, cfg.Window.Width, cfg.Window.Height)
 	}

@@ -29,6 +29,9 @@ var (
 	procCallWindowProc      = user32.NewProc("CallWindowProcW")
 	procCreateIconFromResEx = user32.NewProc("CreateIconFromResourceEx")
 
+	dwmapi                    = windows.NewLazySystemDLL("dwmapi.dll")
+	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
+
 	activeMu   sync.RWMutex
 	activeView webview2.WebView
 	activeHWND uintptr
@@ -39,34 +42,70 @@ var (
 	previousWndProc    uintptr
 	closeToTrayHWND    uintptr
 	closeToTrayEnabled bool
+	titleBarSyncOn     bool
+
+	// Title bar theme bookkeeping; guarded by activeMu. titleBarApplied lets
+	// repeat requests collapse into a no-op, while titleBarPinned records that
+	// the page reported its own scheme and OS theme changes must not win.
+	titleBarDark    bool
+	titleBarApplied bool
+	titleBarPinned  bool
 )
 
 const (
 	gwlpWndProc   = ^uint32(3) // -4 as GWLP_WNDPROC
+	swpNoSize     = 0x0001
+	swpNoMove     = 0x0002
 	swpNoZOrder   = 0x0004
 	swpNoActivate = 0x0010
+	swpFrameChg   = 0x0020
 	swHide        = 0
 	swShow        = 5
 	swRestore     = 9
 	wmClose       = 0x0010
 	wmSetIcon     = 0x0080
+	wmSettingChg  = 0x001A
+	wmDwmColorChg = 0x0320
 	iconSmall     = 0
 	iconBig       = 1
+
+	// DWMWA_USE_IMMERSIVE_DARK_MODE: 20 since Windows 10 2004 (build 19041),
+	// 19 on earlier builds. Both are tried so old systems still switch.
+	dwmwaImmersiveDarkMode        = 20
+	dwmwaImmersiveDarkModePre2004 = 19
 )
 
-// HookCloseToTray intercepts the native close button so that closing the
-// window hides it to the tray instead of destroying the WebView2 host window.
-func HookCloseToTray(hwnd uintptr, enabled bool) {
-	if hwnd == 0 || !enabled {
+// HookCloseToTray subclasses the launcher window. It intercepts the native
+// close button so that closing hides the window to the tray instead of
+// destroying the WebView2 host window. When syncTitleBar is set it also
+// re-applies the title bar theme as Windows reports colour changes.
+func HookCloseToTray(hwnd uintptr, closeToTray, syncTitleBar bool) {
+	if hwnd == 0 {
 		return
 	}
 	closeToTrayHWND = hwnd
-	closeToTrayEnabled = true
+	closeToTrayEnabled = closeToTray
+	titleBarSyncOn = syncTitleBar
+	if !closeToTray && !syncTitleBar {
+		// Neither feature needs the subclass; keep the stock window proc.
+		return
+	}
 	if closeToTrayHook == 0 {
 		closeToTrayHook = windows.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
-			if msg == wmClose && h == closeToTrayHWND && closeToTrayEnabled {
-				procShowWindow.Call(h, swHide)
-				return 0
+			if h == closeToTrayHWND {
+				switch msg {
+				case wmClose:
+					if closeToTrayEnabled {
+						procShowWindow.Call(h, swHide)
+						return 0
+					}
+				case wmSettingChg, wmDwmColorChg:
+					// Only follow the OS while the page has not reported its
+					// own resolved scheme; an explicit DSH preference wins.
+					if titleBarSyncOn && !titleBarIsPinned() {
+						applyTitleBarTheme(h, SystemUsesDarkTheme())
+					}
+				}
 			}
 			r, _, _ := procCallWindowProc.Call(previousWndProc, h, msg, wp, lp)
 			return r
@@ -74,6 +113,85 @@ func HookCloseToTray(hwnd uintptr, enabled bool) {
 	}
 	previousWndProc, _, _ = procGetWindowLongPtr.Call(hwnd, uintptr(gwlpWndProc))
 	procSetWindowLongPtr.Call(hwnd, uintptr(gwlpWndProc), closeToTrayHook)
+}
+
+func titleBarIsPinned() bool {
+	activeMu.RLock()
+	defer activeMu.RUnlock()
+	return titleBarPinned
+}
+
+// SetTitleBarDark switches the native (non-client) title bar between the light
+// and dark system rendering. DSH paints its own dark palette, so without this
+// the window keeps a bright caption above a dark page.
+//
+// The call is recorded as the page-reported state, which stops the window
+// procedure from overriding it on the next OS theme change.
+func SetTitleBarDark(hwnd uintptr, dark bool) {
+	if hwnd == 0 {
+		return
+	}
+	activeMu.Lock()
+	titleBarPinned = true
+	activeMu.Unlock()
+	applyTitleBarTheme(hwnd, dark)
+}
+
+// applyTitleBarTheme performs the DwmSetWindowAttribute call and repaints the
+// frame. It is a no-op when the requested state is already applied.
+func applyTitleBarTheme(hwnd uintptr, dark bool) {
+	activeMu.Lock()
+	if titleBarApplied && titleBarDark == dark {
+		activeMu.Unlock()
+		return
+	}
+	titleBarDark, titleBarApplied = dark, true
+	activeMu.Unlock()
+
+	var value int32
+	if dark {
+		value = 1
+	}
+	// Attribute 20 exists from Windows 10 2004; older builds only honour 19.
+	for _, attr := range []uintptr{dwmwaImmersiveDarkMode, dwmwaImmersiveDarkModePre2004} {
+		if r, _, _ := procDwmSetWindowAttribute.Call(
+			hwnd, attr, uintptr(unsafe.Pointer(&value)), unsafe.Sizeof(value),
+		); r == 0 {
+			break
+		}
+	}
+	// Some builds keep the old caption colour cached until the frame is
+	// recalculated; SWP_FRAMECHANGED forces that without moving the window.
+	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0,
+		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChg)
+}
+
+// SystemUsesDarkTheme reports whether Windows is currently in dark app mode.
+// It fails open (light) when the value is missing, which matches Windows'
+// own default.
+func SystemUsesDarkTheme() bool {
+	key, err := registry.OpenKey(registry.CURRENT_USER,
+		`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+	v, _, err := key.GetIntegerValue("AppsUseLightTheme")
+	if err != nil {
+		return false
+	}
+	return v == 0
+}
+
+// ApplySystemTitleBarTheme paints the title bar from the current Windows app
+// theme without pinning it. The launcher calls this before the first paint so
+// the frame never flashes light on a dark desktop; the page-reported scheme
+// takes over as soon as the web app has resolved its own preference.
+func ApplySystemTitleBarTheme(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	applyTitleBarTheme(hwnd, SystemUsesDarkTheme())
 }
 
 // SetWindowIcon applies the ICO bytes to the window's small (titlebar/taskbar)
