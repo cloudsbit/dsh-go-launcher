@@ -218,6 +218,7 @@ func onTrayReady(cfg config.Config, logger *platform.Logger) {
 	systray.SetTooltip("DeepSeek Harness Launcher")
 	show := systray.AddMenuItem("显示 DSH", "显示 DSH 窗口")
 	recheck := systray.AddMenuItem("重新检查服务", "重新打开 DSH 页面以检查服务状态")
+	restart := systray.AddMenuItem("重启 DSH 服务", "重启 WSL 中的 DSH 服务并重新加载页面")
 	systray.AddSeparator()
 	exit := systray.AddMenuItem("退出", "退出启动器")
 	go func() {
@@ -237,6 +238,29 @@ func onTrayReady(cfg config.Config, logger *platform.Logger) {
 				} else {
 					logger.Printf("tray recheck: service healthy, reloading")
 					platform.NavigateActive("")
+				}
+				cancel()
+			case <-restart.ClickedCh:
+				logger.Printf("tray requested service restart")
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				if err := wsl.RestartService(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
+					logger.Warnf("tray restart: service restart failed: %v", err)
+					platform.MessageBox("DSH Launcher", "重启 DSH 服务失败。\n\n"+err.Error())
+				} else if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
+					logger.Warnf("tray restart: health check failed: %v", err)
+					platform.MessageBox("DSH Launcher", "DSH 服务已重启，但 Web 仍未就绪。\n\n"+err.Error())
+				} else {
+					// The restarted process prints a fresh launch token; the one
+					// captured at startup no longer authenticates.
+					entryURL := cfg.URL
+					if tokenURL, err := wsl.FetchLaunchURL(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
+						logger.Warnf("tray restart: could not obtain launch token URL; opening the plain URL: %v", err)
+					} else {
+						entryURL = tokenURL
+					}
+					platform.SetActiveURL(entryURL)
+					logger.Printf("tray restart: service restarted, reloading")
+					platform.NavigateActive(entryURL)
 				}
 				cancel()
 			case <-exit.ClickedCh:

@@ -323,6 +323,15 @@ func ExitActiveApp() {
 	}
 }
 
+// SetActiveURL replaces the stored entry point. A service restart invalidates
+// the launch token captured at startup, so the stored URL must be refreshed
+// for later re-navigations that pass no explicit URL.
+func SetActiveURL(url string) {
+	activeMu.Lock()
+	activeURL = url
+	activeMu.Unlock()
+}
+
 // NavigateActive reloads the launcher's current entry point on the UI thread.
 // It is used by the tray "recheck" action after the service becomes healthy again.
 func NavigateActive(url string) {

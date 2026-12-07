@@ -13,7 +13,7 @@ Windows amd64 desktop launcher for DeepSeek Harness running inside WSL2 Ubuntu.
 - Native window frame with the app icon, so the page gets the full client area (same layout model as `chrome --app`).
 - Native title bar that follows the page's colour scheme (dark caption bar in dark mode).
 - Minimize, maximize/restore, close-to-tray (native window controls).
-- System tray: show/hide, recheck entry, exit (embedded tray icon).
+- System tray: show/hide, recheck entry, restart DSH service, exit (embedded tray icon).
 - Remembers window position and size.
 - Optional HKCU Run login startup.
 - Logs to `%LOCALAPPDATA%\DSHLauncher\logs\launcher.log`.

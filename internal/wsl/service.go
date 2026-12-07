@@ -65,11 +65,35 @@ func StartService(ctx context.Context, distro, service string) error {
 		return fmt.Errorf("wsl %s systemctl start %s: %w%s; output=%s", distro, service, err, hint, out)
 	}
 
-	// Verify the service really came up before reporting success.
+	return waitActive(ctx, distro, service)
+}
+
+// RestartService replaces the running DSH process with a fresh one. The new
+// process prints its own launch token, so callers must fetch the launch URL
+// again instead of re-navigating to the token obtained before the restart.
+func RestartService(ctx context.Context, distro, service string) error {
+	if distro == "" {
+		distro = "Ubuntu"
+	}
+	if service == "" {
+		service = "dsh-web.service"
+	}
+
+	out, err := runWSL(ctx, "-d", distro, "-u", "root", "--", "systemctl", "restart", service)
+	if err != nil {
+		return fmt.Errorf("wsl %s systemctl restart %s: %w; output=%s", distro, service, err, out)
+	}
+
+	return waitActive(ctx, distro, service)
+}
+
+// waitActive polls until systemd reports the service as active, so callers
+// never report success for a unit that failed right after being started.
+func waitActive(ctx context.Context, distro, service string) error {
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for {
-		out, err = runWSL(checkCtx, "-d", distro, "-u", "root", "--", "systemctl", "is-active", service)
+		out, err := runWSL(checkCtx, "-d", distro, "-u", "root", "--", "systemctl", "is-active", service)
 		if err == nil && out == "active" {
 			// A short settle delay avoids racing the WSL localhost forwarder on cold boot.
 			time.Sleep(400 * time.Millisecond)
