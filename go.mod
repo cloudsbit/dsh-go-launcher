@@ -19,3 +19,8 @@ require (
 	github.com/jchv/go-winloader v0.0.0-20250406163304-c1995be93bd1 // indirect
 	github.com/oxtoacart/bpool v0.0.0-20190530202638-03653db5a59c // indirect
 )
+
+// Local fork of systray v1.2.2 with a Windows-specific fix: the tray context
+// menu now posts WM_NULL after TrackPopupMenu (KB135788) and uses
+// TPM_RIGHTBUTTON, preventing the menu from intermittently vanishing.
+replace github.com/getlantern/systray => ./third_party/systray
