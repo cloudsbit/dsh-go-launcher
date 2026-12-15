@@ -74,6 +74,14 @@ func newMenuItem(title string, tooltip string, parent *MenuItem) *MenuItem {
 // Run initializes GUI and starts the event loop, then invokes the onReady
 // callback. It blocks until systray.Quit() is called.
 func Run(onReady func(), onExit func()) {
+	// Windows ties a window's message queue to the thread that created it.
+	// Upstream only locks the main goroutine in init(); when Run() is invoked
+	// from another goroutine (as DSH's launcher does), that goroutine must be
+	// pinned here too, otherwise the Go scheduler may move it between the
+	// CreateWindowEx in registerSystray() and the GetMessage in nativeLoop(),
+	// making tray messages (e.g. WM_RBUTTONUP) silently undeliverable.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	Register(onReady, onExit)
 	nativeLoop()
 }

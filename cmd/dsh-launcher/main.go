@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -145,7 +146,16 @@ func main() {
 	}()
 
 	// Systray runs its own message loop. The WebView2 window is created on main goroutine.
-	go systray.Run(func() { onTrayReady(cfg, logger) }, func() {})
+	// Windows owns each window's message queue on the thread that created it, so the
+	// goroutine driving systray must stay pinned to one OS thread. Without this the
+	// Go scheduler can migrate it across GetMessage bounds: WM_RBUTTONUP then lands
+	// on the creating thread's queue while GetMessage drains another thread's queue,
+	// and the context menu silently fails to appear.
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		systray.Run(func() { onTrayReady(cfg, logger) }, func() {})
+	}()
 	time.Sleep(250 * time.Millisecond)
 
 	dataDir, _ := os.UserConfigDir()
