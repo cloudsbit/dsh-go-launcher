@@ -5,6 +5,7 @@ package systray
 
 import (
 	"fmt"
+	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,13 @@ var (
 
 func init() {
 	runtime.LockOSThread()
+}
+
+// SetErrorOutput redirects the library's diagnostics (e.g. tray callback
+// failures) to w. By default golog writes to stderr, which a GUI application
+// without a console discards, so the launcher wires this to its log file.
+func SetErrorOutput(w io.Writer) {
+	golog.SetOutputs(w, w)
 }
 
 // MenuItem is used to keep track each menu item of systray.
@@ -60,7 +68,10 @@ func (item *MenuItem) String() string {
 // newMenuItem returns a populated MenuItem object
 func newMenuItem(title string, tooltip string, parent *MenuItem) *MenuItem {
 	return &MenuItem{
-		ClickedCh:   make(chan struct{}),
+		// Buffered so a click that arrives while the consumer goroutine is
+		// busy (e.g. restarting the service) is queued instead of dropped by
+		// the non-blocking send in systrayMenuItemSelected.
+		ClickedCh:   make(chan struct{}, 1),
 		id:          atomic.AddUint32(&currentID, 1),
 		title:       title,
 		tooltip:     tooltip,
@@ -95,15 +106,11 @@ func Register(onReady func(), onExit func()) {
 	if onReady == nil {
 		systrayReady = func() {}
 	} else {
-		// Run onReady on separate goroutine to avoid blocking event loop
-		readyCh := make(chan interface{})
-		go func() {
-			<-readyCh
-			onReady()
-		}()
-		systrayReady = func() {
-			close(readyCh)
-		}
+		// On Windows the callback must run on the tray thread that owns the
+		// tray window (menus are created for that window's message loop);
+		// elsewhere it runs on its own goroutine to avoid blocking the event
+		// loop. readyCallback picks the right placement per platform.
+		systrayReady = readyCallback(onReady)
 	}
 	// unlike onReady, onExit runs in the event loop to make sure it has time to
 	// finish before the process terminates

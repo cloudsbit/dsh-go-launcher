@@ -92,6 +92,9 @@ func main() {
 	}
 	defer logger.Close()
 	logger.Printf("DSH Launcher starting; config=%s", cfgPath)
+	// Route systray diagnostics (e.g. menu display failures) to the launcher
+	// log; a GUI process has no console, so golog's default stderr is lost.
+	systray.SetErrorOutput(logger.Writer())
 
 	if cfg.StartWithWindows {
 		if err := platform.SetAutoStart(true); err != nil {

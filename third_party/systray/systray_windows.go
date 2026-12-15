@@ -1,3 +1,4 @@
+//go:build windows
 // +build windows
 
 package systray
@@ -5,6 +6,7 @@ package systray
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
@@ -31,36 +33,40 @@ var (
 	s32              = windows.NewLazySystemDLL("Shell32.dll")
 	pShellNotifyIcon = s32.NewProc("Shell_NotifyIconW")
 
-	u32                    = windows.NewLazySystemDLL("User32.dll")
-	pCreateMenu            = u32.NewProc("CreateMenu")
-	pCreatePopupMenu       = u32.NewProc("CreatePopupMenu")
-	pCreateWindowEx        = u32.NewProc("CreateWindowExW")
-	pDefWindowProc         = u32.NewProc("DefWindowProcW")
-	pRemoveMenu            = u32.NewProc("RemoveMenu")
-	pDestroyWindow         = u32.NewProc("DestroyWindow")
-	pDispatchMessage       = u32.NewProc("DispatchMessageW")
-	pDrawIconEx            = u32.NewProc("DrawIconEx")
-	pGetCursorPos          = u32.NewProc("GetCursorPos")
-	pGetDC                 = u32.NewProc("GetDC")
-	pGetMessage            = u32.NewProc("GetMessageW")
-	pGetSystemMetrics      = u32.NewProc("GetSystemMetrics")
-	pInsertMenuItem        = u32.NewProc("InsertMenuItemW")
-	pLoadCursor            = u32.NewProc("LoadCursorW")
-	pLoadIcon              = u32.NewProc("LoadIconW")
-	pLoadImage             = u32.NewProc("LoadImageW")
-	pPostMessage           = u32.NewProc("PostMessageW")
-	pPostQuitMessage       = u32.NewProc("PostQuitMessage")
-	pRegisterClass         = u32.NewProc("RegisterClassExW")
-	pRegisterWindowMessage = u32.NewProc("RegisterWindowMessageW")
-	pReleaseDC             = u32.NewProc("ReleaseDC")
-	pSetForegroundWindow   = u32.NewProc("SetForegroundWindow")
-	pSetMenuInfo           = u32.NewProc("SetMenuInfo")
-	pSetMenuItemInfo       = u32.NewProc("SetMenuItemInfoW")
-	pShowWindow            = u32.NewProc("ShowWindow")
-	pTrackPopupMenu        = u32.NewProc("TrackPopupMenu")
-	pTranslateMessage      = u32.NewProc("TranslateMessage")
-	pUnregisterClass       = u32.NewProc("UnregisterClassW")
-	pUpdateWindow          = u32.NewProc("UpdateWindow")
+	u32                       = windows.NewLazySystemDLL("User32.dll")
+	pCreateMenu               = u32.NewProc("CreateMenu")
+	pCreatePopupMenu          = u32.NewProc("CreatePopupMenu")
+	pCreateWindowEx           = u32.NewProc("CreateWindowExW")
+	pDefWindowProc            = u32.NewProc("DefWindowProcW")
+	pRemoveMenu               = u32.NewProc("RemoveMenu")
+	pDestroyWindow            = u32.NewProc("DestroyWindow")
+	pDispatchMessage          = u32.NewProc("DispatchMessageW")
+	pDrawIconEx               = u32.NewProc("DrawIconEx")
+	pGetCursorPos             = u32.NewProc("GetCursorPos")
+	pGetForegroundWindow      = u32.NewProc("GetForegroundWindow")
+	pGetCurrentThreadId       = k32.NewProc("GetCurrentThreadId")
+	pGetWindowThreadProcessId = u32.NewProc("GetWindowThreadProcessId")
+	pAttachThreadInput        = u32.NewProc("AttachThreadInput")
+	pGetDC                    = u32.NewProc("GetDC")
+	pGetMessage               = u32.NewProc("GetMessageW")
+	pGetSystemMetrics         = u32.NewProc("GetSystemMetrics")
+	pInsertMenuItem           = u32.NewProc("InsertMenuItemW")
+	pLoadCursor               = u32.NewProc("LoadCursorW")
+	pLoadIcon                 = u32.NewProc("LoadIconW")
+	pLoadImage                = u32.NewProc("LoadImageW")
+	pPostMessage              = u32.NewProc("PostMessageW")
+	pPostQuitMessage          = u32.NewProc("PostQuitMessage")
+	pRegisterClass            = u32.NewProc("RegisterClassExW")
+	pRegisterWindowMessage    = u32.NewProc("RegisterWindowMessageW")
+	pReleaseDC                = u32.NewProc("ReleaseDC")
+	pSetForegroundWindow      = u32.NewProc("SetForegroundWindow")
+	pSetMenuInfo              = u32.NewProc("SetMenuInfo")
+	pSetMenuItemInfo          = u32.NewProc("SetMenuItemInfoW")
+	pShowWindow               = u32.NewProc("ShowWindow")
+	pTrackPopupMenu           = u32.NewProc("TrackPopupMenu")
+	pTranslateMessage         = u32.NewProc("TranslateMessage")
+	pUnregisterClass          = u32.NewProc("UnregisterClassW")
+	pUpdateWindow             = u32.NewProc("UpdateWindow")
 )
 
 // Contains window class information.
@@ -202,6 +208,10 @@ type winTray struct {
 
 	wmSystrayMessage,
 	wmTaskbarCreated uint32
+
+	// menuOpen guards against re-entering TrackPopupMenu while a menu is
+	// already being tracked (only meaningful on the tray thread).
+	menuOpen bool
 }
 
 // Loads an image from file and shows it in tray.
@@ -247,12 +257,13 @@ var wt winTray
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ms633573(v=vs.85).aspx
 func (t *winTray) wndProc(hWnd windows.Handle, message uint32, wParam, lParam uintptr) (lResult uintptr) {
 	const (
-		WM_RBUTTONUP  = 0x0205
-		WM_LBUTTONUP  = 0x0202
-		WM_COMMAND    = 0x0111
-		WM_ENDSESSION = 0x0016
-		WM_CLOSE      = 0x0010
-		WM_DESTROY    = 0x0002
+		WM_RBUTTONUP   = 0x0205
+		WM_LBUTTONUP   = 0x0202
+		WM_CONTEXTMENU = 0x007B
+		WM_COMMAND     = 0x0111
+		WM_ENDSESSION  = 0x0016
+		WM_CLOSE       = 0x0010
+		WM_DESTROY     = 0x0002
 	)
 	switch message {
 	case WM_COMMAND:
@@ -276,9 +287,15 @@ func (t *winTray) wndProc(hWnd windows.Handle, message uint32, wParam, lParam ui
 		t.muNID.Unlock()
 		systrayExit()
 	case t.wmSystrayMessage:
-		switch lParam {
+		switch uint32(lParam & 0xFFFF) {
 		case WM_RBUTTONUP, WM_LBUTTONUP:
-			t.showMenu()
+			if err := t.showMenu(); err != nil {
+				log.Errorf("Unable to show tray menu: %v", err)
+			}
+		}
+	case WM_CONTEXTMENU:
+		if err := t.showMenu(); err != nil {
+			log.Errorf("Unable to show tray menu: %v", err)
 		}
 	case t.wmTaskbarCreated: // on explorer.exe restarts
 		t.muNID.Lock()
@@ -641,35 +658,63 @@ func (t *winTray) showMenu() error {
 	const (
 		TPM_BOTTOMALIGN = 0x0020
 		TPM_LEFTALIGN   = 0x0000
-		TPM_RIGHTBUTTON = 0x0008
+		TPM_RIGHTBUTTON = 0x0002
+		TPM_RIGHTALIGN  = 0x0008
 		WM_NULL         = 0x0000
 	)
+	if t.menuOpen {
+		return nil
+	}
+	t.menuOpen = true
+	defer func() { t.menuOpen = false }()
+
+	t.muMenus.RLock()
+	menu := t.menus[0]
+	t.muMenus.RUnlock()
+	if menu == 0 {
+		return fmt.Errorf("tray menu is not initialized")
+	}
+
 	p := point{}
 	res, _, err := pGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
 	if res == 0 {
-		return err
+		return fmt.Errorf("GetCursorPos: %w", err)
 	}
-	pSetForegroundWindow.Call(uintptr(t.window))
+	if res, _, _ := pSetForegroundWindow.Call(uintptr(t.window)); res == 0 {
+		// A background process may be refused foreground activation. Attach
+		// our input queue to the current foreground thread and retry so the
+		// menu gets focus and dismisses when clicking elsewhere.
+		fg, _, _ := pGetForegroundWindow.Call()
+		var pid uint32
+		fgThread, _, _ := pGetWindowThreadProcessId.Call(fg, uintptr(unsafe.Pointer(&pid)))
+		curThread, _, _ := pGetCurrentThreadId.Call()
+		if fgThread != 0 && fgThread != curThread {
+			if r, _, _ := pAttachThreadInput.Call(fgThread, curThread, 1); r != 0 {
+				pSetForegroundWindow.Call(uintptr(t.window))
+				pAttachThreadInput.Call(fgThread, curThread, 0)
+			}
+		}
+	}
 
 	res, _, err = pTrackPopupMenu.Call(
-		uintptr(t.menus[0]),
-		TPM_BOTTOMALIGN|TPM_LEFTALIGN|TPM_RIGHTBUTTON,
+		uintptr(menu),
+		TPM_BOTTOMALIGN|TPM_RIGHTALIGN|TPM_RIGHTBUTTON,
 		uintptr(p.X),
 		uintptr(p.Y),
 		0,
 		uintptr(t.window),
 		0,
 	)
-	if res == 0 {
-		return err
-	}
-
 	// KB135788: a notification-icon menu must be "tickled" with a benign
 	// message after TrackPopupMenu, otherwise the menu can immediately
 	// disappear when it is shown for the second time (in our case this is
-	// the intermittent "right click shows nothing" report).
+	// the intermittent "right click shows nothing" report). Do this even when
+	// TrackPopupMenu fails, so a failed attempt cannot break the next one.
 	pPostMessage.Call(uintptr(t.window), WM_NULL, 0, 0)
 
+	if res == 0 {
+		return fmt.Errorf("TrackPopupMenu: %w", err)
+	}
 	return nil
 }
 
@@ -784,6 +829,14 @@ func registerSystray() {
 	}
 
 	systrayReady()
+}
+
+// readyCallback returns the function registerSystray invokes once the tray is
+// initialized. On Windows it runs onReady synchronously on the tray thread:
+// menu handles are bound to the window created there, and creating items from
+// another goroutine can race with the message loop that will display them.
+func readyCallback(onReady func()) func() {
+	return onReady
 }
 
 func nativeLoop() {

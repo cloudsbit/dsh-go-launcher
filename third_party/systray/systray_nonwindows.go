@@ -1,5 +1,5 @@
+//go:build !windows
 // +build !windows
-// go:build !windows
 
 package systray
 
@@ -20,6 +20,20 @@ func nativeLoop() {
 
 func quit() {
 	C.quit()
+}
+
+// readyCallback returns the function registerSystray invokes once the tray is
+// initialized. Non-Windows platforms run onReady on its own goroutine so that
+// it cannot block the native event loop.
+func readyCallback(onReady func()) func() {
+	readyCh := make(chan struct{})
+	go func() {
+		<-readyCh
+		onReady()
+	}()
+	return func() {
+		close(readyCh)
+	}
 }
 
 // SetIcon sets the systray icon.
