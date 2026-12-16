@@ -26,6 +26,7 @@ var (
 	procSendMessage         = user32.NewProc("SendMessageW")
 	procGetWindowRect       = user32.NewProc("GetWindowRect")
 	procMessageBox          = user32.NewProc("MessageBoxW")
+	procSetWindowText       = user32.NewProc("SetWindowTextW")
 	procCallWindowProc      = user32.NewProc("CallWindowProcW")
 	procCreateIconFromResEx = user32.NewProc("CreateIconFromResourceEx")
 
@@ -344,6 +345,23 @@ func NavigateActive(url string) {
 	if w != nil && url != "" {
 		w.Dispatch(func() { w.Navigate(url) })
 	}
+}
+
+// SetWindowTitle overrides the native caption of the launcher window. The page
+// re-applies its own document title on the next navigation, so long-running
+// tray actions use this to show progress and simply restore it afterwards.
+func SetWindowTitle(title string) {
+	activeMu.RLock()
+	hwnd := activeHWND
+	activeMu.RUnlock()
+	if hwnd == 0 {
+		return
+	}
+	t, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return
+	}
+	procSetWindowText.Call(hwnd, uintptr(unsafe.Pointer(t)))
 }
 
 func MessageBox(title, message string) {

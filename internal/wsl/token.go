@@ -29,23 +29,50 @@ func FetchLaunchURL(ctx context.Context, distro, service string) (string, error)
 	if service == "" {
 		service = "dsh-web.service"
 	}
-	// Bound the lookup so a hung `wsl.exe` cannot stall startup. A missing
-	// token only degrades to the plain URL, so failing fast is safe.
-	lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	// Bound the lookup so a hung `wsl.exe` cannot stall the caller. A missing
+	// token only degrades to the plain URL, so failing eventually is safe.
+	lookupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		found, err := fetchLaunchURLOnce(lookupCtx, distro, service)
+		if err == nil {
+			return found, nil
+		}
+		lastErr = err
+		// Right after a restart the health check can pass a beat before the
+		// token line reaches the journal; re-read instead of giving up.
+		if lookupCtx.Err() != nil || !errors.Is(err, errNoLaunchURL) {
+			break
+		}
+		select {
+		case <-time.After(2 * time.Second):
+		case <-lookupCtx.Done():
+		}
+	}
+	return "", lastErr
+}
+
+// errNoLaunchURL marks a successful journal read that contained no token line,
+// which is worth retrying.
+var errNoLaunchURL = errors.New("未在 journal 中找到 dsh web: 启动 URL（请确认服务已启动且 --no-open 仍打印 URL）")
+
+func fetchLaunchURLOnce(ctx context.Context, distro, service string) (string, error) {
 	// journalctl is local to the WSL distro; run as root to read the service
 	// journal. -b confines the search to this boot so we never pick up a token
-	// from a previous process. --no-hostname keeps the format predictable.
-	out, err := runWSL(lookupCtx, "-d", distro, "-u", "root", "--",
-		"journalctl", "-u", service, "-b", "--no-pager", "--no-hostname", "-n", "200")
+	// from a previous process. --no-hostname keeps the format predictable, and
+	// the generous -n keeps a chatty service from pushing the token line out of
+	// the window before the launcher gets to read it.
+	out, err := runWSL(ctx, "-d", distro, "-u", "root", "--",
+		"journalctl", "-u", service, "-b", "--no-pager", "--no-hostname", "-n", "5000")
 	if err != nil {
 		// Do not echo `out`: it contains the token.
 		return "", fmt.Errorf("读取 dsh-web 启动日志失败: %w", err)
 	}
 	found, ok := parseLaunchURL(out)
 	if !ok {
-		return "", errors.New("未在 journal 中找到 dsh web: 启动 URL（请确认服务已启动且 --no-open 仍打印 URL）")
+		return "", errNoLaunchURL
 	}
 	return found, nil
 }

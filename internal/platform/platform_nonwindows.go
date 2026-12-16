@@ -17,6 +17,7 @@ func (l *Logger) Warnf(string, ...any)  {}
 func (l *Logger) Errorf(string, ...any) {}
 func LogPath() string                   { return "" }
 func MessageBox(string, string)         {}
+func SetWindowTitle(string)             {}
 func SetAutoStart(bool) error           { return nil }
 func SetTitleBarDark(uintptr, bool)     {}
 func SystemUsesDarkTheme() bool         { return false }

@@ -2,11 +2,14 @@ package wsl
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // wslExe resolves the WSL launcher. On Windows it lives in System32, which is
@@ -38,7 +41,38 @@ func runWSL(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, exe, args...)
 	hideConsole(cmd)
 	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+	return strings.TrimSpace(decodeWSLOutput(out)), err
+}
+
+// decodeWSLOutput normalises the bytes captured from wsl.exe. Output of the
+// Linux program is forwarded as-is, but wsl.exe's own diagnostics (transport
+// failures such as `Wsl/Service/0x8007274c`) are UTF-16LE. Decoding those
+// keeps error messages readable instead of NUL-separated mojibake.
+func decodeWSLOutput(out []byte) string {
+	if len(out) >= 2 && out[0] == 0xFF && out[1] == 0xFE {
+		return decodeUTF16LE(out[2:])
+	}
+	// Linux output is UTF-8, so it has no NUL bytes at all. A NUL-heavy odd
+	// byte positions is the signature of UTF-16LE ASCII text.
+	odd, pairs := 0, 0
+	for i := 1; i < len(out) && pairs < 256; i += 2 {
+		pairs++
+		if out[i] == 0 {
+			odd++
+		}
+	}
+	if pairs >= 4 && odd*2 >= pairs {
+		return decodeUTF16LE(out)
+	}
+	return string(out)
+}
+
+func decodeUTF16LE(b []byte) string {
+	units := make([]uint16, 0, len(b)/2)
+	for i := 0; i+1 < len(b); i += 2 {
+		units = append(units, binary.LittleEndian.Uint16(b[i:]))
+	}
+	return string(utf16.Decode(units))
 }
 
 // StartService ensures the systemd service is running. Starting an already
@@ -68,9 +102,21 @@ func StartService(ctx context.Context, distro, service string) error {
 	return waitActive(ctx, distro, service)
 }
 
+// ErrRestartUnverified reports that the restart request could not be confirmed.
+// wsl.exe can lose its session with the distro mid-command (for example
+// Wsl/Service/0x8007274c), and the unit is still active, so the DSH process
+// may or may not have been replaced. The caller should reload the page and
+// let the user retry instead of showing a hard failure.
+var ErrRestartUnverified = errors.New("未能确认 DSH 服务已重启")
+
 // RestartService replaces the running DSH process with a fresh one. The new
 // process prints its own launch token, so callers must fetch the launch URL
 // again instead of re-navigating to the token obtained before the restart.
+//
+// wsl.exe sometimes reports a transport failure after systemd has already
+// executed the command, so success is decided by observing the unit's MainPID
+// change rather than by wsl.exe's exit status alone; a request that provably
+// did nothing is retried once.
 func RestartService(ctx context.Context, distro, service string) error {
 	if distro == "" {
 		distro = "Ubuntu"
@@ -79,12 +125,89 @@ func RestartService(ctx context.Context, distro, service string) error {
 		service = "dsh-web.service"
 	}
 
-	out, err := runWSL(ctx, "-d", distro, "-u", "root", "--", "systemctl", "restart", service)
-	if err != nil {
-		return fmt.Errorf("wsl %s systemctl restart %s: %w; output=%s", distro, service, err, out)
+	before, pidErr := serviceMainPID(ctx, distro, service)
+	canVerify := pidErr == nil && before != "" && before != "0"
+
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		out, err := runWSL(ctx, "-d", distro, "-u", "root", "--", "systemctl", "restart", service)
+		if err == nil {
+			return waitActive(ctx, distro, service)
+		}
+		lastErr = fmt.Errorf("wsl %s systemctl restart %s: %w; output=%s", distro, service, err, out)
+		if ctx.Err() != nil {
+			return lastErr
+		}
+		if canVerify {
+			if restarted, _ := waitRestarted(ctx, distro, service, before); restarted {
+				// systemd did replace the process; only the wsl.exe session died.
+				return nil
+			}
+			continue
+		}
+		// Without a baseline PID the only available evidence is the unit
+		// state, and a still-active unit proves nothing: keep retrying.
 	}
 
-	return waitActive(ctx, distro, service)
+	// Both attempts lost their session. If the unit is still active the old
+	// process may be serving (the restart never reached systemd) or the new one
+	// may already be up; only a changed MainPID can tell when we have a
+	// baseline, otherwise report the soft failure so the caller reloads.
+	if active, err := isActive(ctx, distro, service); err == nil && active {
+		if canVerify {
+			if restarted, _ := waitRestarted(ctx, distro, service, before); restarted {
+				return nil
+			}
+		} else {
+			return fmt.Errorf("%w: %v", ErrRestartUnverified, lastErr)
+		}
+	}
+	return lastErr
+}
+
+// serviceMainPID returns the unit's current main PID, or "0" when the unit is
+// not running.
+func serviceMainPID(ctx context.Context, distro, service string) (string, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := runWSL(checkCtx, "-d", distro, "-u", "root", "--",
+		"systemctl", "show", "-p", "MainPID", "--value", service)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// isActive reports whether systemd considers the unit running.
+func isActive(ctx context.Context, distro, service string) (bool, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := runWSL(checkCtx, "-d", distro, "-u", "root", "--", "systemctl", "is-active", service)
+	return out == "active", err
+}
+
+// waitRestarted reports whether the unit's main PID moved away from before,
+// i.e. systemd really replaced the process even if wsl.exe lost the session.
+func waitRestarted(ctx context.Context, distro, service, before string) (bool, error) {
+	deadline := time.Now().Add(20 * time.Second)
+	var lastErr error
+	for {
+		pid, err := serviceMainPID(ctx, distro, service)
+		if err == nil {
+			if pid != "" && pid != "0" && pid != before {
+				return true, nil
+			}
+		} else {
+			lastErr = err
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("main PID did not change from %s", before)
+			}
+			return false, lastErr
+		}
+		time.Sleep(700 * time.Millisecond)
+	}
 }
 
 // waitActive polls until systemd reports the service as active, so callers

@@ -5,12 +5,14 @@ package main
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -234,48 +236,34 @@ func onTrayReady(cfg config.Config, logger *platform.Logger) {
 	restart := systray.AddMenuItem("重启 DSH 服务", "重启 WSL 中的 DSH 服务并重新加载页面")
 	systray.AddSeparator()
 	exit := systray.AddMenuItem("退出", "退出启动器")
+
+	// Restarting the service takes tens of seconds: systemd stops the old
+	// process, starts a new one, and only then does DSH print its next token.
+	// Service actions therefore run on their own goroutine while the dispatch
+	// loop stays free, so "显示 DSH" and "退出" still react during a restart. A
+	// mutex, never taken by the loop itself, drops overlapping clicks instead
+	// of queueing them behind a long operation.
+	var serviceOp sync.Mutex
+	runServiceOp := func(name string, op func(context.Context)) {
+		if !serviceOp.TryLock() {
+			logger.Printf("tray %s ignored: another service operation is still running", name)
+			return
+		}
+		go func() {
+			defer serviceOp.Unlock()
+			op(context.Background())
+		}()
+	}
+
 	go func() {
 		for {
 			select {
 			case <-show.ClickedCh:
 				platform.ShowActiveWindow()
 			case <-recheck.ClickedCh:
-				logger.Printf("tray requested service status check")
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				if err := wsl.StartService(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
-					logger.Warnf("tray recheck: service not healthy: %v", err)
-					platform.MessageBox("DSH Launcher", "DSH 服务未就绪。\n\n"+err.Error())
-				} else if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
-					logger.Warnf("tray recheck: health check failed: %v", err)
-					platform.MessageBox("DSH Launcher", "DSH Web 仍未就绪。\n\n"+err.Error())
-				} else {
-					logger.Printf("tray recheck: service healthy, reloading")
-					platform.NavigateActive("")
-				}
-				cancel()
+				runServiceOp("recheck", func(ctx context.Context) { recheckService(ctx, cfg, logger) })
 			case <-restart.ClickedCh:
-				logger.Printf("tray requested service restart")
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-				if err := wsl.RestartService(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
-					logger.Warnf("tray restart: service restart failed: %v", err)
-					platform.MessageBox("DSH Launcher", "重启 DSH 服务失败。\n\n"+err.Error())
-				} else if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
-					logger.Warnf("tray restart: health check failed: %v", err)
-					platform.MessageBox("DSH Launcher", "DSH 服务已重启，但 Web 仍未就绪。\n\n"+err.Error())
-				} else {
-					// The restarted process prints a fresh launch token; the one
-					// captured at startup no longer authenticates.
-					entryURL := cfg.URL
-					if tokenURL, err := wsl.FetchLaunchURL(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
-						logger.Warnf("tray restart: could not obtain launch token URL; opening the plain URL: %v", err)
-					} else {
-						entryURL = tokenURL
-					}
-					platform.SetActiveURL(entryURL)
-					logger.Printf("tray restart: service restarted, reloading")
-					platform.NavigateActive(entryURL)
-				}
-				cancel()
+				runServiceOp("restart", func(ctx context.Context) { restartService(ctx, cfg, logger) })
 			case <-exit.ClickedCh:
 				logger.Printf("tray requested exit")
 				platform.ExitActiveApp()
@@ -283,4 +271,71 @@ func onTrayReady(cfg config.Config, logger *platform.Logger) {
 			}
 		}
 	}()
+}
+
+// recheckService starts the service if needed, waits for the web UI and reloads
+// the window. It runs away from the tray dispatch loop.
+func recheckService(parent context.Context, cfg config.Config, logger *platform.Logger) {
+	logger.Printf("tray requested service status check")
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
+
+	if err := wsl.StartService(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
+		logger.Warnf("tray recheck: service not healthy: %v", err)
+		go platform.MessageBox("DSH Launcher", "DSH 服务未就绪。\n\n"+err.Error())
+		return
+	}
+	if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
+		logger.Warnf("tray recheck: health check failed: %v", err)
+		go platform.MessageBox("DSH Launcher", "DSH Web 仍未就绪。\n\n"+err.Error())
+		return
+	}
+	logger.Printf("tray recheck: service healthy, reloading")
+	platform.NavigateActive("")
+}
+
+// restartService replaces the WSL service, waits until the new web UI answers
+// and re-navigates the window to the freshly issued launch token.
+func restartService(parent context.Context, cfg config.Config, logger *platform.Logger) {
+	logger.Printf("tray requested service restart")
+	// Long enough to cover systemd's stop timeout, startup and the health wait
+	// even on a slow VM; a hung wsl.exe must not pin the action forever.
+	ctx, cancel := context.WithTimeout(parent, 4*time.Minute)
+	defer cancel()
+
+	platform.SetWindowTitle("正在重启 DSH 服务…")
+	systray.SetTooltip("DeepSeek Harness Launcher — 正在重启 DSH 服务…")
+	defer func() {
+		platform.SetWindowTitle("DeepSeek Harness")
+		systray.SetTooltip("DeepSeek Harness Launcher")
+	}()
+
+	err := wsl.RestartService(ctx, cfg.WSLDistro, cfg.ServiceName)
+	if errors.Is(err, wsl.ErrRestartUnverified) {
+		// systemd lost the session with wsl.exe before answering. Reloading is
+		// harmless: if the old process is still serving, the user can retry.
+		logger.Warnf("tray restart: restart not confirmed, reloading anyway: %v", err)
+	} else if err != nil {
+		logger.Warnf("tray restart: service restart failed: %v", err)
+		go platform.MessageBox("DSH Launcher", "重启 DSH 服务失败。\n\n"+err.Error())
+		return
+	}
+
+	if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
+		logger.Warnf("tray restart: health check failed: %v", err)
+		go platform.MessageBox("DSH Launcher", "DSH 服务已重启，但 Web 仍未就绪。\n\n"+err.Error())
+		return
+	}
+
+	// The restarted process prints a fresh launch token; the one captured at
+	// startup no longer authenticates.
+	entryURL := cfg.URL
+	if tokenURL, err := wsl.FetchLaunchURL(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
+		logger.Warnf("tray restart: could not obtain launch token URL; opening the plain URL: %v", err)
+	} else {
+		entryURL = tokenURL
+	}
+	platform.SetActiveURL(entryURL)
+	platform.NavigateActive(entryURL)
+	logger.Printf("tray restart: service restarted, reloading")
 }
