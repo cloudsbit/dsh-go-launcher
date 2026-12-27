@@ -7,13 +7,12 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"runtime"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"dsh-go-launcher/internal/config"
@@ -21,321 +20,550 @@ import (
 	"dsh-go-launcher/internal/platform"
 	"dsh-go-launcher/internal/wsl"
 
-	"github.com/getlantern/systray"
-	webview2 "github.com/jchv/go-webview2"
+	"github.com/egoist/mygo"
 )
 
-//go:embed assets/dsh.ico
-var trayIcon []byte
+var (
+	//go:embed assets/window.png
+	windowIcon []byte
 
-// titleBarThemeScript runs at document-start in the WebView2 page and mirrors
-// the web app's resolved colour scheme into the native window frame. DSH owns
-// the palette (`body[data-ds-dark-theme]`, published from the Host-backed
-// preference) and publishes the preference on `html[data-ds-theme-source]`, so
-// the launcher follows the page instead of guessing from the OS. Before the
-// boot script has run, the renderer's `prefers-color-scheme` (which WebView2
-// derives from the Windows app theme) is the best available answer.
-const titleBarThemeScript = `(() => {
-  // Only the top document owns the window frame; an embedded frame with a
-  // different palette must not repaint the caption bar.
-  try {
-    if (window.top !== window) return
-  } catch (_) {
-    return
-  }
-  const DARK = 'data-ds-dark-theme'
-  const SOURCE = 'data-ds-theme-source'
-  const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : undefined
-  let last
-  const current = () => {
-    const body = document.body
-    if (body && body.hasAttribute(DARK)) return true
-    const root = document.documentElement
-    if (root) {
-      const source = root.getAttribute(SOURCE)
-      if (source === 'dark') return true
-      if (source === 'light') return false
-    }
-    return media !== undefined && media.matches
-  }
-  const sync = () => {
-    const dark = current()
-    if (dark === last) return
-    // Bind() installs window.dshTitleBarDark before this script runs; if the
-    // bridge is missing, leave last untouched so the next mutation retries.
-    if (typeof window.dshTitleBarDark !== 'function') return
-    try {
-      window.dshTitleBarDark(dark)
-    } catch (_) {}
-    last = dark
-  }
-  new MutationObserver(sync).observe(document, {
-    attributes: true,
-    attributeFilter: [DARK, SOURCE],
-    childList: true,
-    subtree: true,
-  })
-  if (media !== undefined && typeof media.addEventListener === 'function') {
-    media.addEventListener('change', sync)
-  }
-  sync()
-})()`
+	//go:embed assets/tray.png
+	trayIcon []byte
+)
+
+const (
+	windowTitle       = "DeepSeek Harness"
+	dialogTitle       = "DSH Launcher"
+	trayTooltip       = "DeepSeek Harness Launcher"
+	startingTooltip   = "DeepSeek Harness Launcher — 正在启动 DSH 服务…"
+	restartingTitle   = "正在重启 DSH 服务…"
+	restartingTooltip = "DeepSeek Harness Launcher — 正在重启 DSH 服务…"
+
+	// trayID names the tray icon from one launch to the next, and stateKey
+	// where mygo remembers the window's position, size and state
+	// (WindowOptions.StateKey), in window-state.json next to the log.
+	trayID   = "main"
+	stateKey = "main"
+
+	// pageStartTimeout is how long a created window may show no sign of
+	// life from its page before the launcher reports WebView2 as broken.
+	pageStartTimeout = 30 * time.Second
+)
+
+// app holds what the tray actions and the startup goroutine share. Every
+// method may run from any goroutine: mygo forwards its own calls to the main
+// thread, and the fields under mu are guarded.
+type app struct {
+	cfg    config.Config
+	logger *platform.Logger
+
+	mu          sync.Mutex // guards the fields below it
+	tray        *mygo.Tray
+	noTray      bool         // the tray could not be made: closing the window must close it
+	win         *mygo.Window // nil until the service is up, and once the window closed
+	menuItems   []*mygo.MenuItem
+	entryURL    string // the token-bearing URL; it never reaches the log or config.json
+	pageTitle   string // what the page last asked the caption to say
+	statusTitle string // non-empty while a tray action overrides the caption
+	dark        bool   // the scheme the page resolved
+	schemeKnown bool   // the page reported its scheme; OS theme changes must not win
+
+	serviceOp sync.Mutex // held while a tray service operation runs
+}
+
+func (a *app) window() *mygo.Window {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.win
+}
+
+func (a *app) setWindow(w *mygo.Window) {
+	a.mu.Lock()
+	a.win = w
+	a.mu.Unlock()
+}
+
+// setEntryURL replaces the entry point. A service restart invalidates the
+// launch token captured before, so later re-navigations that pass no URL
+// need the fresh one.
+func (a *app) setEntryURL(u string) {
+	a.mu.Lock()
+	a.entryURL = u
+	a.mu.Unlock()
+}
+
+func (a *app) currentEntryURL() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.entryURL
+}
+
+// showWindow brings the window to the front, from the tray or a second
+// launch. It does nothing while the service is still starting.
+func (a *app) showWindow() {
+	if w := a.window(); w != nil {
+		if w.IsMinimized() {
+			w.Restore()
+		}
+		w.Show()
+	}
+}
+
+// navigate loads url, or the entry point when url is empty, in the window.
+func (a *app) navigate(url string) {
+	if url == "" {
+		url = a.currentEntryURL()
+	}
+	if w := a.window(); w != nil && url != "" {
+		if err := w.Page().LoadURL(url); err != nil {
+			// The error may name the URL, so only its type is logged.
+			a.logger.Warnf("navigate: %T", err)
+		}
+	}
+}
+
+// setStatus overrides the window caption and the tray tooltip while a slow
+// tray action runs, and returns what restores them. The page re-applies its
+// own document title on the next navigation, so a title it reports while a
+// status is set is kept for later, not shown.
+func (a *app) setStatus(title, tooltip string) func() {
+	a.mu.Lock()
+	a.statusTitle = title
+	a.mu.Unlock()
+	if w := a.window(); w != nil {
+		w.SetTitle(title)
+	}
+	a.setToolTip(tooltip)
+	return func() {
+		a.mu.Lock()
+		a.statusTitle, title = "", a.pageTitle
+		a.mu.Unlock()
+		if w := a.window(); w != nil {
+			w.SetTitle(title)
+		}
+		a.setToolTip(trayTooltip)
+	}
+}
+
+func (a *app) setToolTip(tip string) {
+	a.mu.Lock()
+	tray := a.tray
+	a.mu.Unlock()
+	if tray != nil {
+		tray.SetToolTip(tip)
+	}
+}
+
+// showError shows an error dialog and blocks until it is dismissed, so tray
+// actions, whose thread must stay free, call it on a goroutine. The first
+// line of message becomes the caption, the rest the detail.
+func (a *app) showError(message string) {
+	caption, detail := platform.SplitMessage(message)
+	_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+		Type:    mygo.MessageError,
+		Title:   dialogTitle,
+		Message: caption,
+		Detail:  detail,
+	})
+}
+
+// reportPageScheme pins the frame to the scheme the page resolved.
+func (a *app) reportPageScheme(dark bool) {
+	a.mu.Lock()
+	a.schemeKnown, a.dark = true, dark
+	a.mu.Unlock()
+	a.applyTitleBarTheme(dark)
+}
+
+// onSystemTheme puts the page's scheme back once mygo repainted the frame
+// for the desktop's: Windows reports a colour change to mygo first, and to
+// this listener right after. Until the page reports a scheme of its own,
+// the frame follows the desktop, as mygo paints it.
+func (a *app) onSystemTheme() {
+	a.mu.Lock()
+	known, dark := a.schemeKnown, a.dark
+	a.mu.Unlock()
+	if known {
+		a.applyTitleBarTheme(dark)
+	}
+}
+
+// applyTitleBarTheme paints the frame on the UI thread, which owns the
+// window's handle.
+func (a *app) applyTitleBarTheme(dark bool) {
+	mygo.RunOnMain(func() {
+		if w := a.window(); w != nil {
+			platform.SetTitleBarDark(w.NativeHandle(), dark)
+		}
+	})
+}
 
 func main() {
 	cfg, cfgPath, err := config.Load()
 	if err != nil {
-		platform.MessageBox("DSH Launcher", "读取配置失败: "+err.Error())
+		platform.MessageBox(dialogTitle, "读取配置失败: "+err.Error())
 		os.Exit(1)
 	}
 	logger, err := platform.NewLogger(cfg.LogLevel)
 	if err != nil {
-		platform.MessageBox("DSH Launcher", "初始化日志失败: "+err.Error())
+		platform.MessageBox(dialogTitle, "初始化日志失败: "+err.Error())
 		os.Exit(1)
 	}
 	defer logger.Close()
 	logger.Printf("DSH Launcher starting; config=%s", cfgPath)
-	// Route systray diagnostics (e.g. menu display failures) to the launcher
-	// log; a GUI process has no console, so golog's default stderr is lost.
-	systray.SetErrorOutput(logger.Writer())
+	// mygo reports what goes wrong under it (WebView2, the notification area)
+	// through the standard logger, and a GUI process has no console.
+	log.SetPrefix("[mygo] ")
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.SetOutput(logger)
 
-	if cfg.StartWithWindows {
-		if err := platform.SetAutoStart(true); err != nil {
-			logger.Printf("enable autostart failed: %v", err)
-		}
-	} else {
-		_ = platform.SetAutoStart(false)
+	a := &app{cfg: cfg, logger: logger, entryURL: cfg.URL, pageTitle: windowTitle}
+
+	// The same name as earlier versions keeps the app's folder under
+	// %APPDATA% (the log, the window state), the Run entry and the tray's
+	// identity.
+	mygo.App.SetName(platform.AppName)
+
+	if !mygo.App.RequestSingleInstanceLock() {
+		// A second launch brings the running instance to the front instead.
+		logger.Printf("another instance is running; handing over")
+		return
 	}
+	if !mygo.WebViewAvailable() {
+		platform.MessageBox(dialogTitle, "未检测到 Microsoft Edge WebView2 Runtime。\n\n请安装 WebView2 Evergreen Runtime 后重试。\n\n日志: "+platform.LogPath())
+		os.Exit(4)
+	}
+	adoptLegacyWebView2Profile(logger)
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	// No menu bar: the page fills the window, as it did in earlier versions.
+	mygo.App.SetMenu(nil)
+	mygo.App.OnSecondInstance(func(args []string, workingDir string) { a.showWindow() })
+	mygo.Theme.OnUpdated(a.onSystemTheme)
+	mygo.App.WhenReady(a.start)
+	if err := mygo.App.Run(); err != nil {
+		logger.Errorf("mygo: %v", err)
+		platform.MessageBox(dialogTitle, "运行失败: "+err.Error())
+	}
+	logger.Printf("DSH Launcher exiting")
+}
 
-	if err := wsl.StartService(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
-		logger.Printf("start WSL service failed: %v", err)
-		platform.MessageBox("DSH Launcher", "启动 WSL 中的 DSH 服务失败。\n\n"+err.Error()+"\n\n日志: "+platform.LogPath())
-		os.Exit(2)
+// adoptLegacyWebView2Profile moves the WebView2 profile from where earlier
+// versions kept it, %APPDATA%\DSHLauncher\WebView2, to where mygo keeps it,
+// %LOCALAPPDATA%\DSHLauncher\WebView2, so the DSH login cookie and the
+// page's site data survive the upgrade. It runs before the first window
+// creates the WebView2 environment, and once: a profile another launcher is
+// running on (its files are locked), or one on another volume, stays where
+// it is, and this launcher starts a fresh one, which the launch token signs
+// in anyway.
+func adoptLegacyWebView2Profile(logger *platform.Logger) {
+	roaming, err := os.UserConfigDir()
+	if err != nil {
+		return
+	}
+	local := os.Getenv("LOCALAPPDATA")
+	if local == "" || filepath.Clean(local) == filepath.Clean(roaming) {
+		return
+	}
+	legacy := filepath.Join(roaming, platform.AppName, "WebView2")
+	current := filepath.Join(local, platform.AppName, "WebView2")
+	if _, err := os.Stat(current); err == nil {
+		return // already moved, or made by a launch before this one
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		return // never had one
+	}
+	if err := os.MkdirAll(filepath.Dir(current), 0700); err != nil {
+		logger.Warnf("WebView2 profile: %v", err)
+		return
+	}
+	if err := os.Rename(legacy, current); err != nil {
+		logger.Printf("WebView2 profile left at %s: %v", legacy, err)
+		return
+	}
+	logger.Printf("WebView2 profile moved to %s", current)
+}
+
+// start runs on the main thread once the app is ready. The tray is there
+// from the first moment, while the service takes its time on a goroutine:
+// earlier versions showed nothing until DSH answered, for as long as two
+// minutes on a cold WSL.
+func (a *app) start() {
+	if err := platform.SetAutoStart(a.cfg.StartWithWindows); err != nil && a.cfg.StartWithWindows {
+		a.logger.Printf("enable autostart failed: %v", err)
+	}
+	a.setupTray()
+	go a.bootstrap()
+}
+
+func (a *app) setupTray() {
+	show := &mygo.MenuItem{ID: "show", Label: "显示 DSH", ToolTip: "显示 DSH 窗口", Disabled: true}
+	recheck := &mygo.MenuItem{ID: "recheck", Label: "重新检查服务", ToolTip: "重新打开 DSH 页面以检查服务状态", Disabled: true}
+	restart := &mygo.MenuItem{ID: "restart", Label: "重启 DSH 服务", ToolTip: "重启 WSL 中的 DSH 服务并重新加载页面", Disabled: true}
+	exit := &mygo.MenuItem{ID: "exit", Label: "退出", ToolTip: "退出启动器"}
+	show.Click = func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }
+	recheck.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("recheck", a.recheckService) }
+	restart.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("restart", a.restartService) }
+	exit.Click = func(*mygo.MenuItem, *mygo.Window) {
+		a.logger.Printf("tray requested exit")
+		mygo.App.Quit()
+	}
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		ID:      trayID,
+		Icon:    trayIcon,
+		ToolTip: startingTooltip,
+		Menu: mygo.NewMenu([]*mygo.MenuItem{
+			show, recheck, restart, mygo.Separator(), exit,
+		}),
+	})
+	if err != nil {
+		// Without a tray icon the window is the only way out: closing it
+		// must close it, not hide it.
+		a.logger.Errorf("tray icon: %v", err)
+		a.mu.Lock()
+		a.noTray = true
+		a.mu.Unlock()
+		return
+	}
+	// A left click shows the window; the menu stays on the right click.
+	tray.OnClick(a.showWindow)
+	a.mu.Lock()
+	a.tray, a.menuItems = tray, []*mygo.MenuItem{show, recheck, restart}
+	a.mu.Unlock()
+}
+
+// bootstrap starts the DSH service, waits for its web UI and opens the
+// window on the launch URL. It runs off the main thread, which keeps
+// answering the tray meanwhile.
+func (a *app) bootstrap() {
+	cfg := a.cfg
+	if err := wsl.StartService(context.Background(), cfg.WSLDistro, cfg.ServiceName); err != nil {
+		a.logger.Printf("start WSL service failed: %v", err)
+		a.showError("启动 WSL 中的 DSH 服务失败。\n\n" + err.Error() + "\n\n日志: " + platform.LogPath())
+		mygo.App.Exit(2)
+		return
 	}
 
 	timeout := time.Duration(cfg.StartupTimeoutSeconds) * time.Second
 	poll := time.Duration(cfg.PollIntervalMS) * time.Millisecond
-	waitCtx, waitCancel := context.WithTimeout(ctx, timeout)
-	defer waitCancel()
+	waitCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
-	logger.Printf("waiting for %s", cfg.URL)
+	a.logger.Printf("waiting for %s", cfg.URL)
 	if err := health.WaitReady(waitCtx, cfg.URL, poll); err != nil {
-		logger.Printf("DSH health check failed: %v", err)
-		platform.MessageBox("DSH Launcher", fmt.Sprintf("DSH Web 在 %s 内未就绪。\n\n%s\n\n查看日志: %s", timeout, err, platform.LogPath()))
-		os.Exit(3)
+		a.logger.Printf("DSH health check failed: %v", err)
+		a.showError(fmt.Sprintf("DSH Web 在 %s 内未就绪。\n\n%s\n\n查看日志: %s", timeout, err, platform.LogPath()))
+		mygo.App.Exit(3)
+		return
 	}
-	logger.Printf("DSH is ready: %s", cfg.URL)
+	a.logger.Printf("DSH is ready: %s", cfg.URL)
 
-	//Fetch the one-time launch URL from the service journal. DSH exchanges this
-	//token for a signed browser cookie on the first navigation, so the user does
-	//not have to paste the token manually. The URL (and its token) stays in
-	//memory only — it is never written to config.json or the log file.
+	// DSH exchanges this token for a signed browser cookie on the first
+	// navigation, so the user does not have to paste it. The URL stays in
+	// memory only: it never reaches config.json or the log.
 	entryURL := cfg.URL
-	if tokenURL, err := wsl.FetchLaunchURL(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
-		logger.Warnf("could not obtain launch token URL; opening the plain URL: %v", err)
+	if tokenURL, err := wsl.FetchLaunchURL(context.Background(), cfg.WSLDistro, cfg.ServiceName); err != nil {
+		a.logger.Warnf("could not obtain launch token URL; opening the plain URL: %v", err)
 	} else {
 		entryURL = tokenURL
-		// Log only the origin; the query string carries the secret token.
 		if u, e := url.Parse(tokenURL); e == nil {
-			logger.Printf("obtained launch URL (token redacted): %s://%s", u.Scheme, u.Host)
+			a.logger.Printf("obtained launch URL (token redacted): %s://%s", u.Scheme, u.Host)
 		}
 	}
+	a.setEntryURL(entryURL)
 
-	// Signal handling runs on its own goroutine so Ctrl+C / SIGTERM can end the app.
-	go func() {
-		<-ctx.Done()
-		logger.Printf("shutdown signal received")
-		platform.ExitActiveApp()
-	}()
+	// On the main thread, in one turn: the listeners must be in place
+	// before the page can report anything.
+	mygo.RunOnMain(func() { a.openWindow(entryURL) })
+}
 
-	// Systray runs its own message loop. The WebView2 window is created on main goroutine.
-	// Windows owns each window's message queue on the thread that created it, so the
-	// goroutine driving systray must stay pinned to one OS thread. Without this the
-	// Go scheduler can migrate it across GetMessage bounds: WM_RBUTTONUP then lands
-	// on the creating thread's queue while GetMessage drains another thread's queue,
-	// and the context menu silently fails to appear.
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		systray.Run(func() { onTrayReady(cfg, logger) }, func() {})
-	}()
-	time.Sleep(250 * time.Millisecond)
-
-	dataDir, _ := os.UserConfigDir()
-	webviewData := filepath.Join(dataDir, "DSHLauncher", "WebView2")
-	_ = os.MkdirAll(webviewData, 0700)
-
-	wv := webview2.NewWithOptions(webview2.WebViewOptions{
-		Debug:     cfg.Debug,
-		AutoFocus: true,
-		DataPath:  webviewData,
-		WindowOptions: webview2.WindowOptions{
-			Title:  "DeepSeek Harness",
-			Width:  uint(cfg.Window.Width),
-			Height: uint(cfg.Window.Height),
-			IconId: 1, // embedded RT_GROUP_ICON from rsrc_windows_amd64.syso
-			Center: cfg.Window.X < 0 || cfg.Window.Y < 0,
-		},
-	})
-	if wv == nil {
-		platform.MessageBox("DSH Launcher", "创建 WebView2 窗口失败。请确认已安装 Microsoft Edge WebView2 Runtime。")
-		os.Exit(4)
+// openWindow creates the main window on the entry URL and wires the tray to
+// it. Main thread only.
+func (a *app) openWindow(entryURL string) {
+	cfg := a.cfg
+	devtools := mygo.DevToolsDisabled
+	if cfg.Debug {
+		devtools = mygo.DevToolsEnabled
 	}
-
-	hwnd := uintptr(wv.Window())
-	platform.SetWindowIcon(hwnd, trayIcon)
-	platform.HookCloseToTray(hwnd, cfg.CloseToTray, cfg.SyncTitleBarTheme)
-	if cfg.SyncTitleBarTheme {
-		// Paint the frame from the Windows app theme before the page loads so
-		// a dark desktop never flashes a white caption bar. The page then
-		// reports its own resolved scheme and takes over.
-		platform.ApplySystemTitleBarTheme(hwnd)
-		if err := wv.Bind("dshTitleBarDark", func(dark bool) {
-			platform.SetTitleBarDark(hwnd, dark)
-		}); err != nil {
-			logger.Warnf("could not bind title bar theme bridge: %v", err)
-		} else {
-			wv.Init(titleBarThemeScript)
-		}
+	opts := mygo.WindowOptions{
+		Title:  windowTitle,
+		URL:    entryURL,
+		Width:  cfg.Window.Width,
+		Height: cfg.Window.Height,
+		// Shown once the page is ready, so no blank window shows first.
+		Hidden: true,
+		Page:   mygo.PageOptions{DevTools: devtools},
 	}
-	if cfg.Window.Remember && cfg.Window.X >= 0 && cfg.Window.Y >= 0 {
-		platform.RestoreWindow(hwnd, cfg.Window.X, cfg.Window.Y, cfg.Window.Width, cfg.Window.Height)
-	}
-	platform.AttachWindow(hwnd, logger)
-
-	wv.Navigate(entryURL)
-	logger.Printf("WebView2 navigating to launch URL (token redacted)")
-
-	// Keep a handle for tray callbacks. activeURL is the token-bearing URL so
-	// tray "recheck" re-navigates with the one-time token if the cookie was not
-	// yet established; once authentication succeeds the browser stays logged in.
-	platform.SetActiveWebView(wv, hwnd, entryURL, logger)
-	wv.Run()
-
 	if cfg.Window.Remember {
-		x, y, width, height, ok := platform.GetWindowRect(hwnd)
-		if ok {
-			cfg.Window.X, cfg.Window.Y = x, y
-			cfg.Window.Width, cfg.Window.Height = width, height
-			_ = config.Save(cfgPath, cfg)
+		// mygo restores what it saved under the key, as long as it is on a
+		// connected display; the position an earlier version wrote to
+		// config.json is where the window goes until there is one.
+		opts.StateKey = stateKey
+		if cfg.Window.X >= 0 && cfg.Window.Y >= 0 {
+			opts.Position = &mygo.Point{X: cfg.Window.X, Y: cfg.Window.Y}
 		}
 	}
-	logger.Printf("DSH Launcher exiting")
-	wv.Destroy()
-	systray.Quit()
+	if cfg.SyncTitleBarTheme {
+		opts.Page.PreloadScript = platform.TitleBarThemeScript
+	}
+
+	w := mygo.NewWindow(opts)
+	a.setWindow(w)
+	if err := w.SetIcon(windowIcon); err != nil {
+		a.logger.Warnf("window icon: %v", err)
+	}
+	// The window is created hidden and shows once its page is ready, so a
+	// WebView2 that fails to start would leave it invisible with only the
+	// log to say why (mygo raises no page event then). The first sign of
+	// life from the page cancels a check that otherwise reports it.
+	var alive atomic.Bool
+	live := func() { alive.Store(true) }
+	time.AfterFunc(pageStartTimeout, func() {
+		if !alive.Load() {
+			a.logger.Errorf("WebView2 did not start within %s", pageStartTimeout)
+			a.showError("WebView2 窗口没有就绪。\n\n请确认已安装 Microsoft Edge WebView2 Runtime，且没有其他程序占用它的配置目录；然后从托盘退出并重试。\n\n日志: " + platform.LogPath())
+		}
+	})
+	w.OnReadyToShow(func() {
+		live()
+		w.Show()
+	})
+	w.OnClosed(func() {
+		a.setWindow(nil)
+		a.logger.Printf("window closed")
+	})
+	w.OnClose(func(e *mygo.CloseEvent) {
+		// Closing hides the window to the tray. A quit closes it for good:
+		// a window kept open would cancel the quit.
+		a.mu.Lock()
+		noTray := a.noTray
+		a.mu.Unlock()
+		if cfg.CloseToTray && !noTray && !e.Quitting {
+			e.PreventDefault()
+			w.Hide()
+			a.logger.Debugf("window hidden to the tray")
+		}
+	})
+	page := w.Page()
+	page.OnPageTitleUpdated(func(e *mygo.TitleEvent) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if e.Title != "" {
+			a.pageTitle = e.Title
+		}
+		if a.statusTitle != "" {
+			e.PreventDefault()
+		}
+	})
+	page.OnDidNavigate(func(string) { live() })
+	// WebView2 shows its own error page; the log tells which failure that
+	// was. The URL of the failure carries the token, so it is left out.
+	page.OnDidFailLoad(func(err *mygo.LoadError) {
+		live()
+		a.logger.Warnf("page failed to load: %s (code %d)", err.Description, err.Code)
+	})
+	if !cfg.Debug {
+		// As before, without the inspector the page has no context menu.
+		page.OnContextMenu(func(e *mygo.ContextMenuEvent) { e.PreventDefault() })
+	}
+	if cfg.SyncTitleBarTheme {
+		page.OnConsoleMessage(func(m mygo.ConsoleMessage) {
+			// The page's console may hold anything, the token included, so
+			// nothing of it is logged.
+			if dark, ok := platform.ParseSchemeReport(m.Text); ok {
+				a.reportPageScheme(dark)
+			}
+		})
+	}
+	a.logger.Printf("WebView2 navigating to launch URL (token redacted)")
+
+	for _, item := range a.trayMenuItems() {
+		item.SetEnabled(true)
+	}
+	a.setToolTip(trayTooltip)
 }
 
-func onTrayReady(cfg config.Config, logger *platform.Logger) {
-	systray.SetIcon(trayIcon)
-	systray.SetTitle("DSH Launcher")
-	systray.SetTooltip("DeepSeek Harness Launcher")
-	show := systray.AddMenuItem("显示 DSH", "显示 DSH 窗口")
-	recheck := systray.AddMenuItem("重新检查服务", "重新打开 DSH 页面以检查服务状态")
-	restart := systray.AddMenuItem("重启 DSH 服务", "重启 WSL 中的 DSH 服务并重新加载页面")
-	systray.AddSeparator()
-	exit := systray.AddMenuItem("退出", "退出启动器")
+func (a *app) trayMenuItems() []*mygo.MenuItem {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.menuItems
+}
 
-	// Restarting the service takes tens of seconds: systemd stops the old
-	// process, starts a new one, and only then does DSH print its next token.
-	// Service actions therefore run on their own goroutine while the dispatch
-	// loop stays free, so "显示 DSH" and "退出" still react during a restart. A
-	// mutex, never taken by the loop itself, drops overlapping clicks instead
-	// of queueing them behind a long operation.
-	var serviceOp sync.Mutex
-	runServiceOp := func(name string, op func(context.Context)) {
-		if !serviceOp.TryLock() {
-			logger.Printf("tray %s ignored: another service operation is still running", name)
-			return
-		}
-		go func() {
-			defer serviceOp.Unlock()
-			op(context.Background())
-		}()
+// runServiceOp runs a service action of the tray on a goroutine. Restarting
+// takes tens of seconds, so the action must not block the menu's thread,
+// and the mutex, never taken by the menu itself, drops an overlapping click
+// instead of queueing it behind the long operation.
+func (a *app) runServiceOp(name string, op func(context.Context)) {
+	if !a.serviceOp.TryLock() {
+		a.logger.Printf("tray %s ignored: another service operation is still running", name)
+		return
 	}
-
 	go func() {
-		for {
-			select {
-			case <-show.ClickedCh:
-				platform.ShowActiveWindow()
-			case <-recheck.ClickedCh:
-				runServiceOp("recheck", func(ctx context.Context) { recheckService(ctx, cfg, logger) })
-			case <-restart.ClickedCh:
-				runServiceOp("restart", func(ctx context.Context) { restartService(ctx, cfg, logger) })
-			case <-exit.ClickedCh:
-				logger.Printf("tray requested exit")
-				platform.ExitActiveApp()
-				return
-			}
-		}
+		defer a.serviceOp.Unlock()
+		op(context.Background())
 	}()
 }
 
-// recheckService starts the service if needed, waits for the web UI and reloads
-// the window. It runs away from the tray dispatch loop.
-func recheckService(parent context.Context, cfg config.Config, logger *platform.Logger) {
-	logger.Printf("tray requested service status check")
+// recheckService starts the service if needed, waits for the web UI and
+// reloads the entry point.
+func (a *app) recheckService(parent context.Context) {
+	cfg := a.cfg
+	a.logger.Printf("tray requested service status check")
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 
 	if err := wsl.StartService(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
-		logger.Warnf("tray recheck: service not healthy: %v", err)
-		go platform.MessageBox("DSH Launcher", "DSH 服务未就绪。\n\n"+err.Error())
+		a.logger.Warnf("tray recheck: service not healthy: %v", err)
+		go a.showError("DSH 服务未就绪。\n\n" + err.Error())
 		return
 	}
 	if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
-		logger.Warnf("tray recheck: health check failed: %v", err)
-		go platform.MessageBox("DSH Launcher", "DSH Web 仍未就绪。\n\n"+err.Error())
+		a.logger.Warnf("tray recheck: health check failed: %v", err)
+		go a.showError("DSH Web 仍未就绪。\n\n" + err.Error())
 		return
 	}
-	logger.Printf("tray recheck: service healthy, reloading")
-	platform.NavigateActive("")
+	a.logger.Printf("tray recheck: service healthy, reloading")
+	a.navigate("")
 }
 
-// restartService replaces the WSL service, waits until the new web UI answers
-// and re-navigates the window to the freshly issued launch token.
-func restartService(parent context.Context, cfg config.Config, logger *platform.Logger) {
-	logger.Printf("tray requested service restart")
-	// Long enough to cover systemd's stop timeout, startup and the health wait
-	// even on a slow VM; a hung wsl.exe must not pin the action forever.
+// restartService replaces the WSL service, waits until the new web UI
+// answers and re-navigates the window to the freshly issued launch token.
+func (a *app) restartService(parent context.Context) {
+	cfg := a.cfg
+	a.logger.Printf("tray requested service restart")
+	// Long enough to cover systemd's stop timeout, startup and the health
+	// wait even on a slow VM; a hung wsl.exe must not pin the action forever.
 	ctx, cancel := context.WithTimeout(parent, 4*time.Minute)
 	defer cancel()
 
-	platform.SetWindowTitle("正在重启 DSH 服务…")
-	systray.SetTooltip("DeepSeek Harness Launcher — 正在重启 DSH 服务…")
-	defer func() {
-		platform.SetWindowTitle("DeepSeek Harness")
-		systray.SetTooltip("DeepSeek Harness Launcher")
-	}()
+	done := a.setStatus(restartingTitle, restartingTooltip)
+	defer done()
 
 	err := wsl.RestartService(ctx, cfg.WSLDistro, cfg.ServiceName)
 	if errors.Is(err, wsl.ErrRestartUnverified) {
-		// systemd lost the session with wsl.exe before answering. Reloading is
-		// harmless: if the old process is still serving, the user can retry.
-		logger.Warnf("tray restart: restart not confirmed, reloading anyway: %v", err)
+		// systemd lost the session with wsl.exe before answering. Reloading
+		// is harmless: if the old process is still serving, the user can retry.
+		a.logger.Warnf("tray restart: restart not confirmed, reloading anyway: %v", err)
 	} else if err != nil {
-		logger.Warnf("tray restart: service restart failed: %v", err)
-		go platform.MessageBox("DSH Launcher", "重启 DSH 服务失败。\n\n"+err.Error())
+		a.logger.Warnf("tray restart: service restart failed: %v", err)
+		go a.showError("重启 DSH 服务失败。\n\n" + err.Error())
 		return
 	}
 
 	if err := health.WaitReady(ctx, cfg.URL, time.Duration(cfg.PollIntervalMS)*time.Millisecond); err != nil {
-		logger.Warnf("tray restart: health check failed: %v", err)
-		go platform.MessageBox("DSH Launcher", "DSH 服务已重启，但 Web 仍未就绪。\n\n"+err.Error())
+		a.logger.Warnf("tray restart: health check failed: %v", err)
+		go a.showError("DSH 服务已重启，但 Web 仍未就绪。\n\n" + err.Error())
 		return
 	}
 
-	// The restarted process prints a fresh launch token; the one captured at
-	// startup no longer authenticates.
+	// The restarted process prints a fresh launch token; the one captured
+	// before no longer authenticates.
 	entryURL := cfg.URL
 	if tokenURL, err := wsl.FetchLaunchURL(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
-		logger.Warnf("tray restart: could not obtain launch token URL; opening the plain URL: %v", err)
+		a.logger.Warnf("tray restart: could not obtain launch token URL; opening the plain URL: %v", err)
 	} else {
 		entryURL = tokenURL
 	}
-	platform.SetActiveURL(entryURL)
-	platform.NavigateActive(entryURL)
-	logger.Printf("tray restart: service restarted, reloading")
+	a.setEntryURL(entryURL)
+	a.navigate(entryURL)
+	a.logger.Printf("tray restart: service restarted, reloading")
 }

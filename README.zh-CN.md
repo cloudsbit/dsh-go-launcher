@@ -4,6 +4,8 @@
 
 面向运行在 WSL2 Ubuntu 中的 DeepSeek Harness 的 Windows amd64 桌面启动器。
 
+窗口、托盘和对话框由 [mygo](https://github.com/egoist/mygo) 提供——一个纯 Go 的桌面框架：不需要 cgo，也不再内置第三方托盘库，因此在 WSL/Linux 下即可交叉编译出 Windows exe。
+
 ## 功能
 
 - 在 WSL Ubuntu 中启动 `dsh-web.service`。
@@ -13,10 +15,11 @@
 - 使用原生窗口边框和应用图标，页面占满整个客户区（与 `chrome --app` 的布局模型一致）。
 - 原生标题栏跟随页面配色（深色主题时同步为深色标题栏）。
 - 最小化、最大化/还原、关闭到托盘（使用原生窗口控件）。
-- 系统托盘：显示/隐藏、重新检查、重启 DSH 服务、退出（内嵌托盘图标）。
-- 记住窗口位置和大小。
+- 系统托盘，在 WSL 启动期间就已出现：左键单击显示窗口，菜单可重新检查、重启 DSH 服务或退出（内嵌托盘图标）。
+- 记住窗口位置、大小和最大化状态。
+- 单实例：再次运行 exe 只会把正在运行的窗口带到前台。
 - 可选开机自启（写入 HKCU Run）。
-- 日志输出到 `%LOCALAPPDATA%\DSHLauncher\logs\launcher.log`。
+- 日志输出到 `%APPDATA%\DSHLauncher\logs\launcher.log`。
 
 ## WSL 服务配置
 
@@ -70,7 +73,7 @@ curl -I http://127.0.0.1:5080/
 
 安装：
 
-- Go 1.23+
+- Go 1.27.3 及以上（较旧的 `go` 命令会自动下载 `go.mod` 指定的工具链）
 - Git
 - Microsoft Edge WebView2 Runtime（Evergreen）
 - 此项目为纯 Go 构建，不需要 Windows SDK。
@@ -89,7 +92,7 @@ go build -trimpath -ldflags="-s -w -H windowsgui" -o dist\dsh-launcher.exe .\cmd
 Unblock-File -LiteralPath dist\dsh-launcher.exe
 ```
 
-EXE 以及窗口/任务栏图标来自 `cmd/dsh-launcher/assets/dsh.ico`，通过已提交的 `cmd/dsh-launcher/rsrc_windows_amd64.syso` 嵌入。更换 ICO 后需要重新生成该资源文件，可执行 `make icon`（或 `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/dsh-launcher/assets/dsh.ico -o cmd/dsh-launcher/rsrc_windows_amd64.syso`）。
+资源管理器里 EXE 显示的图标来自 `cmd/dsh-launcher/assets/dsh.ico`，通过已提交的 `cmd/dsh-launcher/rsrc_windows_amd64.syso` 嵌入。更换 ICO 后需要重新生成该资源文件，可执行 `make icon`（或 `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/dsh-launcher/assets/dsh.ico -o cmd/dsh-launcher/rsrc_windows_amd64.syso`）。窗口标题栏/任务栏图标以及托盘图标则来自同目录下的 `window.png` 和 `tray.png`。
 
 ## 从 WSL 构建（交叉编译 Windows amd64）
 
@@ -112,7 +115,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
 setfattr -x user.Zone.Identifier dist/dsh-launcher.exe 2>/dev/null || true
 ```
 
-注意：依赖版本可能要求比 Ubuntu 默认软件包更新的 Go 工具链。如果是这样，请从 go.dev 安装 Go 1.23+。如果希望 EXE 能立即被 Windows 看到，建议在 `/mnt/c/...` 下的目录中构建。如果你通过邮件、浏览器下载等会重新写入 Mark-of-the-Web 的方式传输 exe，在 Windows 上仍需要手动解除一次锁定。
+注意：mygo 需要 Go 1.27.3 及以上。在默认的 `GOTOOLCHAIN=auto` 下，较旧的 `go` 第一次会自动下载该工具链；否则请从 go.dev 安装。如果希望 EXE 能立即被 Windows 看到，建议在 `/mnt/c/...` 下的目录中构建。如果你通过邮件、浏览器下载等会重新写入 Mark-of-the-Web 的方式传输 exe，在 Windows 上仍需要手动解除一次锁定。
 
 ## Makefile 用法
 
@@ -156,9 +159,11 @@ make clean            # 清理 dist/
 ## 首次运行
 
 1. 运行 `dsh-launcher.exe`。
-2. 启动器会启动 WSL 和服务，然后等待 HTTP 端点就绪。
-3. 就绪后打开 WebView2 窗口。
+2. 托盘图标立即出现。启动器会启动 WSL 和服务，然后等待 HTTP 端点就绪；在此之前托盘菜单只有“退出”可用。
+3. 页面就绪后打开 WebView2 窗口。
 4. 默认情况下，点击关闭按钮会隐藏到托盘。可通过托盘菜单“退出”结束程序。
+
+从 mygo 重写之前的版本升级时，请先退出旧版启动器：两者读取同一个 WebView2 配置。首次启动时，该配置会从 `%APPDATA%\DSHLauncher\WebView2` 移动到现在的位置 `%LOCALAPPDATA%\DSHLauncher\WebView2`，DSH 的登录状态随之保留。如果旧版启动器仍在运行并占用该配置，它不会被移动，新版会用启动令牌登录一个全新的配置。
 
 ## 配置
 
@@ -166,9 +171,11 @@ make clean            # 清理 dist/
 
 默认端点为 `http://127.0.0.1:5080/`。请保持 `url` 与 systemd 服务中传给 `dsh` 的端口（`--port 5080`）一致。
 
-`debug: true` 会启用 WebView2 DevTools（F12 / Ctrl+Shift+I）；设为 `false` 可禁用。
+`window.width` 和 `window.height` 是窗口的尺寸，单位为 DIP。`window.remember`（默认 `true`）开启时，mygo 会在程序退出时把窗口位置、大小和最大化状态保存到 `%APPDATA%\DSHLauncher\window-state.json`，下次启动时恢复；`window.x` 和 `window.y` 只在尚无保存状态时作为初始位置使用。
 
-`sync_titlebar_theme: true`（默认）让原生窗口边框跟随 DSH 实际渲染的配色：启动器在 document-start 阶段注入脚本，监听 `body[data-ds-dark-theme]` 与 `html[data-ds-theme-source]`，然后调用 `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`。因此即使 Windows 本身处于浅色模式，深色的 DSH 页面也会得到深色标题栏；在 DSH 设置里切换外观时，标题栏会立刻重绘。页面启动前，边框先按 Windows 应用主题着色，避免出现白色闪屏。设为 `false` 则标题栏完全交给 Windows 决定。
+`debug: true` 会启用 WebView2 DevTools（F12 / Ctrl+Shift+I）和页面的右键菜单；设为 `false` 会同时禁用两者。
+
+`sync_titlebar_theme: true`（默认）让原生窗口边框跟随 DSH 实际渲染的配色：启动器在 document-start 阶段注入脚本，监听 `body[data-ds-dark-theme]` 与 `html[data-ds-theme-source]`，把配色方案报告给 Go，再由 Go 调用 `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`。因此即使 Windows 本身处于浅色模式，深色的 DSH 页面也会得到深色标题栏；在 DSH 设置里切换外观时，标题栏会立刻重绘；Windows 外观每次变化后，也会重新套用页面的配色。页面启动前，边框先按 Windows 应用主题着色，避免出现白色闪屏。设为 `false` 则标题栏完全交给 Windows 决定。
 
 ## 重要说明 / 限制
 
@@ -179,12 +186,12 @@ make clean            # 清理 dist/
 - `sync_titlebar_theme` 需要 Windows 10 1809 及以上；更早的系统上标题栏会保持浅色。
 - DSH 仅在 localhost 提供服务。除非确实需要将服务暴露到局域网，否则不要将监听地址改为 `0.0.0.0`。
 - WebView2 的配置数据存放在 `%LOCALAPPDATA%\DSHLauncher\WebView2`。
-- 窗口位置恢复是尽力而为的；如果保存的坐标超出当前显示器范围，Windows 可能会重新定位窗口。
+- 窗口位置恢复是尽力而为的：mygo 只在保存的状态位于已连接的显示器上时才恢复它，否则窗口使用配置中的位置。
 - 必须启用 WSL localhost 转发（现代 WSL2 默认开启）。如果 Windows 中无法访问 `127.0.0.1:5080`，请检查 `wsl --status`、WSL 网络模式和服务日志。
 
 ## 键盘快捷键
 
-- 适用 WebView2/Chromium 的标准快捷键。`debug: true` 时 DevTools 可用。
+- 窗口没有菜单栏。WebView2 自带的按键（F5 / Ctrl+R 刷新、Ctrl+F 查找、Ctrl+Plus 缩放）随检查器一起提供：`debug: true` 时可用，`debug: false` 时关闭。
 
 ## 故障排查
 
@@ -195,8 +202,8 @@ wsl.exe -d Ubuntu -u root -- systemctl status dsh-web.service
 wsl.exe -d Ubuntu -u root -- journalctl -u dsh-web.service -n 100 --no-pager
 ```
 
-日志：
+日志（以 `[mygo]` 开头的行来自框架本身，内容涉及 WebView2 和通知区域；如果 WebView2 启动失败，窗口创建 30 秒后会弹出提示，具体原因见这些行）：
 
 ```powershell
-notepad "$env:LOCALAPPDATA\DSHLauncher\logs\launcher.log"
+notepad "$env:APPDATA\DSHLauncher\logs\launcher.log"
 ```

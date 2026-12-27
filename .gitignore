@@ -1,6 +1,9 @@
 # Build output
 /dist/
 
+# Local Go module/build cache used when the sandbox GOPATH is read-only
+/.gocache/
+
 # IDE / editor
 /.idea/
 .vscode/

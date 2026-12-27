@@ -4,6 +4,8 @@
 
 Windows amd64 desktop launcher for DeepSeek Harness running inside WSL2 Ubuntu.
 
+The window, tray and dialogs come from [mygo](https://github.com/egoist/mygo), a desktop framework in pure Go: no cgo and no vendored tray library, so the Windows exe cross-compiles from WSL or Linux.
+
 ## What it does
 
 - Starts `dsh-web.service` in WSL Ubuntu.
@@ -13,10 +15,11 @@ Windows amd64 desktop launcher for DeepSeek Harness running inside WSL2 Ubuntu.
 - Native window frame with the app icon, so the page gets the full client area (same layout model as `chrome --app`).
 - Native title bar that follows the page's colour scheme (dark caption bar in dark mode).
 - Minimize, maximize/restore, close-to-tray (native window controls).
-- System tray: show/hide, recheck entry, restart DSH service, exit (embedded tray icon).
-- Remembers window position and size.
+- System tray, there from the first moment while WSL starts: a left click shows the window, the menu rechecks the service, restarts it, or exits (embedded tray icon).
+- Remembers window position, size and maximized state.
+- Single instance: launching the exe again brings the running window to the front.
 - Optional HKCU Run login startup.
-- Logs to `%LOCALAPPDATA%\DSHLauncher\logs\launcher.log`.
+- Logs to `%APPDATA%\DSHLauncher\logs\launcher.log`.
 
 ## WSL service setup
 
@@ -69,7 +72,7 @@ If systemd is not enabled, `wsl.exe --system`/`systemctl` won't work; enable sys
 ## Build on Windows (recommended)
 
 Install:
-- Go 1.23+
+- Go 1.27.3 or newer (an older `go` command downloads the toolchain that `go.mod` names)
 - Git
 - Microsoft Edge WebView2 Runtime (Evergreen)
 - Windows SDK is not required for this Go-only build.
@@ -88,7 +91,7 @@ go build -trimpath -ldflags="-s -w -H windowsgui" -o dist\dsh-launcher.exe .\cmd
 Unblock-File -LiteralPath dist\dsh-launcher.exe
 ```
 
-The EXE and window/taskbar icon come from `cmd/dsh-launcher/assets/dsh.ico` through the checked-in `cmd/dsh-launcher/rsrc_windows_amd64.syso`. After changing the ICO, run `make icon` (or `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/dsh-launcher/assets/dsh.ico -o cmd/dsh-launcher/rsrc_windows_amd64.syso`) to regenerate it.
+Explorer shows the EXE with `cmd/dsh-launcher/assets/dsh.ico`, embedded through the checked-in `cmd/dsh-launcher/rsrc_windows_amd64.syso`. After changing the ICO, run `make icon` (or `go run github.com/akavel/rsrc@v0.10.2 -ico cmd/dsh-launcher/assets/dsh.ico -o cmd/dsh-launcher/rsrc_windows_amd64.syso`) to regenerate it. The window's icon in its title bar and on the taskbar, and the tray icon, are `window.png` and `tray.png` next to it.
 
 ## Build from WSL (cross-compile Windows amd64)
 
@@ -111,14 +114,16 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
 setfattr -x user.Zone.Identifier dist/dsh-launcher.exe 2>/dev/null || true
 ```
 
-Note: dependency versions may require a newer Go toolchain than Ubuntu's default package. If so, install Go 1.23+ from go.dev. Build from a directory under `/mnt/c/...` if you want the EXE immediately visible to Windows. If you copy the exe through a channel that re-applies Mark-of-the-Web (email, browser download), you will still need to unblock it once on Windows.
+Note: mygo needs Go 1.27.3 or newer. With `GOTOOLCHAIN=auto` (the default), an older `go` downloads it the first time; otherwise install Go from go.dev. Build from a directory under `/mnt/c/...` if you want the EXE immediately visible to Windows. If you copy the exe through a channel that re-applies Mark-of-the-Web (email, browser download), you will still need to unblock it once on Windows.
 
 ## First run
 
 1. Run `dsh-launcher.exe`.
-2. The launcher starts WSL and the service, then waits for the HTTP endpoint.
-3. The WebView2 window opens once ready.
+2. The tray icon appears at once. The launcher starts WSL and the service, then waits for the HTTP endpoint; until then the tray's menu only offers Exit.
+3. The WebView2 window opens once the page is ready.
 4. Close button hides to tray by default. Use tray > Exit to quit.
+
+When upgrading from a version before the mygo rewrite, exit the old launcher first: both read the same WebView2 profile. That profile moves on the first launch from `%APPDATA%\DSHLauncher\WebView2` to where it lives now, `%LOCALAPPDATA%\DSHLauncher\WebView2`, keeping the DSH login. A profile another launcher is still running on stays where it is, and this launcher signs a fresh one in with the launch token.
 
 ## Configuration
 
@@ -126,9 +131,11 @@ Edit `config.json` next to the EXE. The app creates a default config if missing.
 
 The default endpoint is `http://127.0.0.1:5080/`. Keep `url` in sync with the port passed to `dsh` in the systemd unit (`--port 5080`).
 
-`debug: true` enables WebView2 DevTools (F12 / Ctrl+Shift+I); set false to disable them.
+`window.width` and `window.height` are the window's size in DIPs. With `window.remember` (default `true`) mygo saves the position, size and maximized state to `%APPDATA%\DSHLauncher\window-state.json` when the app quits and restores them at the next launch; `window.x` and `window.y` serve as the position until a state was saved.
 
-`sync_titlebar_theme: true` (default) makes the native window frame follow the colour scheme DSH actually renders: the launcher injects a document-start script that watches `body[data-ds-dark-theme]` / `html[data-ds-theme-source]` and calls `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`. So a dark DSH page gets a dark caption bar even when Windows itself is in light mode, and switching the appearance in DSH settings repaints the title bar immediately. Before the page boots, the frame matches the Windows app theme so there is no white flash. Set it to `false` to leave the title bar entirely to Windows.
+`debug: true` enables WebView2 DevTools (F12 / Ctrl+Shift+I) and the page's context menu; set false to disable both.
+
+`sync_titlebar_theme: true` (default) makes the native window frame follow the colour scheme DSH actually renders: the launcher injects a document-start script that watches `body[data-ds-dark-theme]` / `html[data-ds-theme-source]` and reports the scheme to Go, which calls `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`. So a dark DSH page gets a dark caption bar even when Windows itself is in light mode, and switching the appearance in DSH settings repaints the title bar immediately; after each Windows appearance change the page's scheme is applied again. Before the page boots, the frame matches the Windows app theme so there is no white flash. Set it to `false` to leave the title bar entirely to Windows.
 
 ## Important notes / limitations
 
@@ -139,12 +146,12 @@ The default endpoint is `http://127.0.0.1:5080/`. Keep `url` in sync with the po
 - `sync_titlebar_theme` needs Windows 10 1809 or newer; on older builds the title bar stays light.
 - DSH is served on localhost. Do not change the bind address to `0.0.0.0` unless you intend to expose the service to your LAN.
 - WebView2 profile data is stored under `%LOCALAPPDATA%\DSHLauncher\WebView2`.
-- Window placement restore is best-effort; Windows may reposition a window if saved coordinates are outside the current monitor layout.
+- Window placement restore is best-effort: mygo restores the saved state only where it lies on a connected display, and the window gets its configured position otherwise.
 - WSL localhost forwarding must be enabled (default in modern WSL2). If `127.0.0.1:5080` is not reachable from Windows, inspect `wsl --status`, WSL networking mode, and the service logs.
 
 ## Keyboard shortcuts
 
-- Standard WebView2/Chromium shortcuts apply. `debug: true` keeps DevTools available.
+- The window has no menu bar. WebView2's own keys (F5 / Ctrl+R reload, Ctrl+F find, Ctrl+Plus zoom) come with the inspector: they work with `debug: true` and are off with `debug: false`.
 
 ## Troubleshooting
 
@@ -155,8 +162,8 @@ wsl.exe -d Ubuntu -u root -- systemctl status dsh-web.service
 wsl.exe -d Ubuntu -u root -- journalctl -u dsh-web.service -n 100 --no-pager
 ```
 
-Logs:
+Logs (lines prefixed `[mygo]` are the framework's own, about WebView2 and the notification area; if WebView2 fails to start, a dialog says so 30 seconds after the window was created, and these lines say why):
 
 ```powershell
-notepad "$env:LOCALAPPDATA\DSHLauncher\logs\launcher.log"
+notepad "$env:APPDATA\DSHLauncher\logs\launcher.log"
 ```
