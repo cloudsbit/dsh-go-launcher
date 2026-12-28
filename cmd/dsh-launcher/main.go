@@ -315,11 +315,11 @@ func (a *app) start() {
 }
 
 func (a *app) setupTray() {
-	show := &mygo.MenuItem{ID: "show", Label: "显示 DSH", ToolTip: "显示 DSH 窗口", Disabled: true}
-	recheck := &mygo.MenuItem{ID: "recheck", Label: "重新检查服务", ToolTip: "重新打开 DSH 页面以检查服务状态", Disabled: true}
-	restart := &mygo.MenuItem{ID: "restart", Label: "重启 DSH 服务", ToolTip: "重启 WSL 中的 DSH 服务并重新加载页面", Disabled: true}
-	openLog := &mygo.MenuItem{ID: "log", Label: "打开日志", ToolTip: "在资源管理器中显示启动器日志"}
-	exit := &mygo.MenuItem{ID: "exit", Label: "退出", ToolTip: "退出启动器"}
+	show := &mygo.MenuItem{ID: "show", Label: "Show DSH", ToolTip: "Show the DSH window", Disabled: true}
+	recheck := &mygo.MenuItem{ID: "recheck", Label: "Recheck Service", ToolTip: "Reopen the DSH page to check the service status", Disabled: true}
+	restart := &mygo.MenuItem{ID: "restart", Label: "Restart DSH Service", ToolTip: "Restart the DSH service in WSL and reload the page", Disabled: true}
+	openLog := &mygo.MenuItem{ID: "log", Label: "Open Log", ToolTip: "Show the launcher log in Explorer"}
+	exit := &mygo.MenuItem{ID: "exit", Label: "Exit", ToolTip: "Quit the launcher"}
 	show.Click = func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }
 	recheck.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("recheck", a.recheckService) }
 	restart.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("restart", a.restartService) }
