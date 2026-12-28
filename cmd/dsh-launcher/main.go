@@ -105,6 +105,11 @@ func (a *app) showWindow() {
 		if w.IsMinimized() {
 			w.Restore()
 		}
+		// Before it draws again, undo the memory target the hide to the
+		// tray set (OnShow restores it for the other paths too).
+		if p := w.Page(); p != nil {
+			p.SetMemoryTarget(mygo.MemoryNormal)
+		}
 		w.Show()
 	}
 }
@@ -167,25 +172,26 @@ func (a *app) showError(message string) {
 	})
 }
 
-// reportPageScheme pins the frame to the scheme the page resolved.
+// reportPageScheme pins the app's appearance to the scheme the page
+// resolved, remembers it for the next launch, and repaints the frame once
+// more through the older DWM attribute, which Windows 10 builds before 2004
+// answer where mygo's own does not.
 func (a *app) reportPageScheme(dark bool) {
 	a.mu.Lock()
 	a.schemeKnown, a.dark = true, dark
 	a.mu.Unlock()
+	mygo.Theme.SetSource(themeSource(dark))
+	if err := platform.SaveTitleBarTheme(dark); err != nil {
+		a.logger.Debugf("save title bar theme: %v", err)
+	}
 	a.applyTitleBarTheme(dark)
 }
 
-// onSystemTheme puts the page's scheme back once mygo repainted the frame
-// for the desktop's: Windows reports a colour change to mygo first, and to
-// this listener right after. Until the page reports a scheme of its own,
-// the frame follows the desktop, as mygo paints it.
-func (a *app) onSystemTheme() {
-	a.mu.Lock()
-	known, dark := a.schemeKnown, a.dark
-	a.mu.Unlock()
-	if known {
-		a.applyTitleBarTheme(dark)
+func themeSource(dark bool) mygo.ThemeSource {
+	if dark {
+		return mygo.ThemeDark
 	}
+	return mygo.ThemeLight
 }
 
 // applyTitleBarTheme paints the frame on the UI thread, which owns the
@@ -235,10 +241,23 @@ func main() {
 	}
 	adoptLegacyWebView2Profile(logger)
 
-	// No menu bar: the page fills the window, as it did in earlier versions.
+	// The windows carry their own menu bar, hidden until Alt is pressed;
+	// without this call a default application menu would be installed too.
 	mygo.App.SetMenu(nil)
+
+	// The scheme the page resolved last time pins the appearance before
+	// any window exists, so the frame and the page agree from the first
+	// frame; the page reports its own as soon as it has resolved it.
+	if cfg.SyncTitleBarTheme {
+		if dark, ok := platform.LoadTitleBarTheme(); ok {
+			a.mu.Lock()
+			a.schemeKnown, a.dark = true, dark
+			a.mu.Unlock()
+			mygo.Theme.SetSource(themeSource(dark))
+		}
+	}
+
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) { a.showWindow() })
-	mygo.Theme.OnUpdated(a.onSystemTheme)
 	mygo.App.WhenReady(a.start)
 	if err := mygo.App.Run(); err != nil {
 		logger.Errorf("mygo: %v", err)
@@ -299,10 +318,18 @@ func (a *app) setupTray() {
 	show := &mygo.MenuItem{ID: "show", Label: "显示 DSH", ToolTip: "显示 DSH 窗口", Disabled: true}
 	recheck := &mygo.MenuItem{ID: "recheck", Label: "重新检查服务", ToolTip: "重新打开 DSH 页面以检查服务状态", Disabled: true}
 	restart := &mygo.MenuItem{ID: "restart", Label: "重启 DSH 服务", ToolTip: "重启 WSL 中的 DSH 服务并重新加载页面", Disabled: true}
+	openLog := &mygo.MenuItem{ID: "log", Label: "打开日志", ToolTip: "在资源管理器中显示启动器日志"}
 	exit := &mygo.MenuItem{ID: "exit", Label: "退出", ToolTip: "退出启动器"}
 	show.Click = func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }
 	recheck.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("recheck", a.recheckService) }
 	restart.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("restart", a.restartService) }
+	openLog.Click = func(*mygo.MenuItem, *mygo.Window) {
+		go func() {
+			if err := mygo.Shell.RevealItem(platform.LogPath()); err != nil {
+				a.logger.Warnf("reveal log: %v", err)
+			}
+		}()
+	}
 	exit.Click = func(*mygo.MenuItem, *mygo.Window) {
 		a.logger.Printf("tray requested exit")
 		mygo.App.Quit()
@@ -312,7 +339,7 @@ func (a *app) setupTray() {
 		Icon:    trayIcon,
 		ToolTip: startingTooltip,
 		Menu: mygo.NewMenu([]*mygo.MenuItem{
-			show, recheck, restart, mygo.Separator(), exit,
+			show, recheck, restart, mygo.Separator(), openLog, mygo.Separator(), exit,
 		}),
 	})
 	if err != nil {
@@ -391,7 +418,25 @@ func (a *app) openWindow(entryURL string) {
 		Height: cfg.Window.Height,
 		// Shown once the page is ready, so no blank window shows first.
 		Hidden: true,
-		Page:   mygo.PageOptions{DevTools: devtools},
+		// A menu bar hidden until Alt is pressed, whose shortcuts (reload,
+		// zoom, print) work all along, as WebView2's own keys did before.
+		AutoHideMenuBar: true,
+		Page: mygo.PageOptions{
+			DevTools: devtools,
+			// The interactions WebView2 enables by default, which mygo
+			// turns off for an app's own pages: the user's zoom, a
+			// touchpad's pinch and its swipe through the history.
+			ZoomControl:     true,
+			PinchZoom:       true,
+			SwipeNavigation: true,
+		},
+	}
+	// Only the DSH origin is the launcher's own; the permission handler
+	// below decides what it may use.
+	if u, err := url.Parse(cfg.URL); err == nil && u.Host != "" {
+		opts.Page.TrustedOrigins = []string{u.Scheme + "://" + u.Host}
+	} else {
+		a.logger.Warnf("config url %q does not name an origin", cfg.URL)
 	}
 	if cfg.Window.Remember {
 		// mygo restores what it saved under the key, as long as it is on a
@@ -411,6 +456,17 @@ func (a *app) openWindow(entryURL string) {
 	if err := w.SetIcon(windowIcon); err != nil {
 		a.logger.Warnf("window icon: %v", err)
 	}
+	// The scheme the page pinned before: mygo has painted the frame from
+	// the appearance already; this repeats it through the older DWM
+	// attribute, which Windows 10 builds before 2004 answer.
+	a.mu.Lock()
+	pinnedScheme, pinnedDark := a.schemeKnown, a.dark
+	a.mu.Unlock()
+	if pinnedScheme {
+		platform.SetTitleBarDark(w.NativeHandle(), pinnedDark)
+	}
+	// Shortcuts the auto-hidden menu bar carries even while it is hidden.
+	w.SetMenu(a.pageMenu())
 	// The window is created hidden and shows once its page is ready, so a
 	// WebView2 that fails to start would leave it invisible with only the
 	// log to say why (mygo raises no page event then). The first sign of
@@ -427,6 +483,12 @@ func (a *app) openWindow(entryURL string) {
 		live()
 		w.Show()
 	})
+	// Shown again: the page drew its caches down while it was hidden.
+	w.OnShow(func() {
+		if p := w.Page(); p != nil {
+			p.SetMemoryTarget(mygo.MemoryNormal)
+		}
+	})
 	w.OnClosed(func() {
 		a.setWindow(nil)
 		a.logger.Printf("window closed")
@@ -440,10 +502,27 @@ func (a *app) openWindow(entryURL string) {
 		if cfg.CloseToTray && !noTray && !e.Quitting {
 			e.PreventDefault()
 			w.Hide()
+			// Hidden for who knows how long: let the web engine give its
+			// caches back; the window's show restores it (OnShow).
+			if p := w.Page(); p != nil {
+				p.SetMemoryTarget(mygo.MemoryLow)
+			}
 			a.logger.Debugf("window hidden to the tray")
 		}
 	})
 	page := w.Page()
+	page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
+		// DSH may have the notifications; the camera, the microphone and
+		// the location it does not get, whichever mode decides what a
+		// trusted page is.
+		for _, p := range req.Permissions {
+			if p != mygo.PermissionNotifications {
+				a.logger.Debugf("denied %v of %s", req.Permissions, req.Origin)
+				return false
+			}
+		}
+		return true
+	})
 	page.OnPageTitleUpdated(func(e *mygo.TitleEvent) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -480,6 +559,31 @@ func (a *app) openWindow(entryURL string) {
 		item.SetEnabled(true)
 	}
 	a.setToolTip(trayTooltip)
+}
+
+// pageMenu is the window's menu bar, hidden until Alt shows it. Its
+// shortcuts work all along, which restores the keys WebView2's own answered
+// before the mygo rewrite: reload, the user's zoom and print. The
+// developer tools follow debug.
+func (a *app) pageMenu() *mygo.Menu {
+	items := []*mygo.MenuItem{
+		{Role: mygo.RoleReload, Label: "刷新"},
+		{Role: mygo.RoleForceReload, Label: "强制刷新"},
+		mygo.Separator(),
+		{Role: mygo.RoleZoomIn, Label: "放大"},
+		{Role: mygo.RoleZoomOut, Label: "缩小"},
+		{Role: mygo.RoleResetZoom, Label: "实际大小"},
+		mygo.Separator(),
+		{Label: "打印", Accelerator: "CmdOrCtrl+P", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if w := a.window(); w != nil {
+				w.Page().Print()
+			}
+		}},
+	}
+	if a.cfg.Debug {
+		items = append(items, &mygo.MenuItem{Role: mygo.RoleToggleDevTools, Label: "开发者工具"})
+	}
+	return mygo.NewMenu(items)
 }
 
 func (a *app) trayMenuItems() []*mygo.MenuItem {

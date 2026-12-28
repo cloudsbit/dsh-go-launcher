@@ -15,7 +15,8 @@ The window, tray and dialogs come from [mygo](https://github.com/egoist/mygo), a
 - Native window frame with the app icon, so the page gets the full client area (same layout model as `chrome --app`).
 - Native title bar that follows the page's colour scheme (dark caption bar in dark mode).
 - Minimize, maximize/restore, close-to-tray (native window controls).
-- System tray, there from the first moment while WSL starts: a left click shows the window, the menu rechecks the service, restarts it, or exits (embedded tray icon).
+- System tray, there from the first moment while WSL starts: a left click shows the window, and the menu rechecks the service, restarts it, opens the log, or exits (embedded tray icon).
+- User zoom (Ctrl+wheel), touchpad pinch, swipe through history, and reload/zoom/print shortcuts on a menu bar that stays hidden until Alt is pressed.
 - Remembers window position, size and maximized state.
 - Single instance: launching the exe again brings the running window to the front.
 - Optional HKCU Run login startup.
@@ -135,14 +136,15 @@ The default endpoint is `http://127.0.0.1:5080/`. Keep `url` in sync with the po
 
 `debug: true` enables WebView2 DevTools (F12 / Ctrl+Shift+I) and the page's context menu; set false to disable both.
 
-`sync_titlebar_theme: true` (default) makes the native window frame follow the colour scheme DSH actually renders: the launcher injects a document-start script that watches `body[data-ds-dark-theme]` / `html[data-ds-theme-source]` and reports the scheme to Go, which calls `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`. So a dark DSH page gets a dark caption bar even when Windows itself is in light mode, and switching the appearance in DSH settings repaints the title bar immediately; after each Windows appearance change the page's scheme is applied again. Before the page boots, the frame matches the Windows app theme so there is no white flash. Set it to `false` to leave the title bar entirely to Windows.
+`sync_titlebar_theme: true` (default) makes the launcher follow the colour scheme DSH actually renders: a document-start script watches `body[data-ds-dark-theme]` / `html[data-ds-theme-source]` and reports the scheme to Go, which pins the app's appearance to it and remembers it in `%APPDATA%\DSHLauncher\titlebar-theme`, so the next launch starts in that scheme from the first frame. The window frame and the tray menu follow that scheme rather than Windows'; changing the appearance in DSH settings repaints everything at once. On Windows 10 builds before 2004 the caption colour is applied through the older DWM attribute as well. Set it to `false` to leave the appearance to Windows.
 
 ## Important notes / limitations
 
 - This is source code, not a prebuilt/Windows-tested binary. It must be built and tested on your Windows machine.
 - WebView2 Evergreen Runtime must be installed. Windows 11 usually includes it; otherwise install Microsoft's Evergreen Runtime.
 - The app starts the systemd service but intentionally does not stop it when the desktop window exits; DSH remains available to other clients.
-- `close_to_tray` hides the window rather than terminating the process.
+- `close_to_tray` hides the window rather than terminating the process. While it is hidden, the page hands its memory back until it shows again.
+- DSH may use the system's notifications; the camera, microphone and location it asks for are denied.
 - `sync_titlebar_theme` needs Windows 10 1809 or newer; on older builds the title bar stays light.
 - DSH is served on localhost. Do not change the bind address to `0.0.0.0` unless you intend to expose the service to your LAN.
 - WebView2 profile data is stored under `%LOCALAPPDATA%\DSHLauncher\WebView2`.
@@ -151,7 +153,7 @@ The default endpoint is `http://127.0.0.1:5080/`. Keep `url` in sync with the po
 
 ## Keyboard shortcuts
 
-- The window has no menu bar. WebView2's own keys (F5 / Ctrl+R reload, Ctrl+F find, Ctrl+Plus zoom) come with the inspector: they work with `debug: true` and are off with `debug: false`.
+- The window has a menu bar that stays hidden until Alt is pressed; its shortcuts work all along: F5 / Ctrl+R reload, Ctrl+Shift+R force-reload, Ctrl+Plus / Ctrl+Minus / Ctrl+0 zoom, Ctrl+P print. `debug: true` adds the developer tools (F12 / Ctrl+Shift+I) and the page's context menu; with `debug: false` it has neither, and there is no in-page find.
 
 ## Troubleshooting
 
