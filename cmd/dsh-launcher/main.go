@@ -642,7 +642,7 @@ func (a *app) restartService(parent context.Context) {
 	done := a.setStatus(restartingTitle, restartingTooltip)
 	defer done()
 
-	err := wsl.RestartService(ctx, cfg.WSLDistro, cfg.ServiceName)
+	cursor, err := wsl.RestartServiceSince(ctx, cfg.WSLDistro, cfg.ServiceName)
 	if errors.Is(err, wsl.ErrRestartUnverified) {
 		// systemd lost the session with wsl.exe before answering. Reloading
 		// is harmless: if the old process is still serving, the user can retry.
@@ -660,9 +660,12 @@ func (a *app) restartService(parent context.Context) {
 	}
 
 	// The restarted process prints a fresh launch token; the one captured
-	// before no longer authenticates.
+	// before no longer authenticates. Only a line printed after the restart is
+	// accepted: the port answers before the new process logs, and the last
+	// line of the journal is then still the old process's, which leaves the
+	// page at "unauthorized" until the user reloads by hand.
 	entryURL := cfg.URL
-	if tokenURL, err := wsl.FetchLaunchURL(ctx, cfg.WSLDistro, cfg.ServiceName); err != nil {
+	if tokenURL, err := wsl.FetchLaunchURLAfter(ctx, cfg.WSLDistro, cfg.ServiceName, cursor); err != nil {
 		a.logger.Warnf("tray restart: could not obtain launch token URL; opening the plain URL: %v", err)
 	} else {
 		entryURL = tokenURL

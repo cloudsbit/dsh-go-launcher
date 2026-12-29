@@ -28,3 +28,16 @@ func TestParseLaunchURLNone(t *testing.T) {
 		t.Fatal("expected no launch URL")
 	}
 }
+
+func TestParseJournalCursor(t *testing.T) {
+	out := "Dec 02 11:39:48 host dsh[1]: dsh web: http://127.0.0.1:5080/?token=abc\n" +
+		"-- Cursor: s=7f1a9c3d2b5e4f6081a2b3c4d5e6f708;i=1234;b=9abcdef0c1d2e3f405162738495a6b7c;d=2026-12-02 10:39:48;" //nolint:line-length
+	got := parseJournalCursor(out)
+	want := "s=7f1a9c3d2b5e4f6081a2b3c4d5e6f708;i=1234;b=9abcdef0c1d2e3f405162738495a6b7c;d=2026-12-02 10:39:48;"
+	if got != want {
+		t.Fatalf("parseJournalCursor() = %q, want %q", got, want)
+	}
+	if parseJournalCursor("no cursor here") != "" {
+		t.Fatal("output without a cursor line must yield an empty cursor")
+	}
+}

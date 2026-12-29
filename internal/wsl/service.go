@@ -118,12 +118,24 @@ var ErrRestartUnverified = errors.New("未能确认 DSH 服务已重启")
 // change rather than by wsl.exe's exit status alone; a request that provably
 // did nothing is retried once.
 func RestartService(ctx context.Context, distro, service string) error {
+	_, err := RestartServiceSince(ctx, distro, service)
+	return err
+}
+
+// RestartServiceSince is RestartService that also returns the journal cursor
+// of the unit's newest entry from before the restart. FetchLaunchURLAfter
+// takes it to read only the token the restarted process prints.
+func RestartServiceSince(ctx context.Context, distro, service string) (string, error) {
 	if distro == "" {
 		distro = "Ubuntu"
 	}
 	if service == "" {
 		service = "dsh-web.service"
 	}
+
+	// Read before anything is sent to systemd: once the restart runs, the
+	// old process's last lines and the new process's first ones interleave.
+	cursor := journalCursor(ctx, distro, service)
 
 	before, pidErr := serviceMainPID(ctx, distro, service)
 	canVerify := pidErr == nil && before != "" && before != "0"
@@ -132,16 +144,16 @@ func RestartService(ctx context.Context, distro, service string) error {
 	for attempt := 1; attempt <= 2; attempt++ {
 		out, err := runWSL(ctx, "-d", distro, "-u", "root", "--", "systemctl", "restart", service)
 		if err == nil {
-			return waitActive(ctx, distro, service)
+			return cursor, waitActive(ctx, distro, service)
 		}
 		lastErr = fmt.Errorf("wsl %s systemctl restart %s: %w; output=%s", distro, service, err, out)
 		if ctx.Err() != nil {
-			return lastErr
+			return cursor, lastErr
 		}
 		if canVerify {
 			if restarted, _ := waitRestarted(ctx, distro, service, before); restarted {
 				// systemd did replace the process; only the wsl.exe session died.
-				return nil
+				return cursor, nil
 			}
 			continue
 		}
@@ -156,13 +168,13 @@ func RestartService(ctx context.Context, distro, service string) error {
 	if active, err := isActive(ctx, distro, service); err == nil && active {
 		if canVerify {
 			if restarted, _ := waitRestarted(ctx, distro, service, before); restarted {
-				return nil
+				return cursor, nil
 			}
 		} else {
-			return fmt.Errorf("%w: %v", ErrRestartUnverified, lastErr)
+			return cursor, fmt.Errorf("%w: %v", ErrRestartUnverified, lastErr)
 		}
 	}
-	return lastErr
+	return cursor, lastErr
 }
 
 // serviceMainPID returns the unit's current main PID, or "0" when the unit is
