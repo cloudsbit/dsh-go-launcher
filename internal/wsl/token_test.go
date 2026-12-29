@@ -30,14 +30,23 @@ func TestParseLaunchURLNone(t *testing.T) {
 }
 
 func TestParseJournalCursor(t *testing.T) {
-	out := "Dec 02 11:39:48 host dsh[1]: dsh web: http://127.0.0.1:5080/?token=abc\n" +
-		"-- Cursor: s=7f1a9c3d2b5e4f6081a2b3c4d5e6f708;i=1234;b=9abcdef0c1d2e3f405162738495a6b7c;d=2026-12-02 10:39:48;" //nolint:line-length
-	got := parseJournalCursor(out)
-	want := "s=7f1a9c3d2b5e4f6081a2b3c4d5e6f708;i=1234;b=9abcdef0c1d2e3f405162738495a6b7c;d=2026-12-02 10:39:48;"
-	if got != want {
-		t.Fatalf("parseJournalCursor() = %q, want %q", got, want)
+	want := "s=db9628820aee48ba85ad4523dacb1c1d;i=168650;b=405ab1cf7b8549a7bf8a708e28643215;m=5f2d946ad7;t=663bb4f00d608;x=45b6df4823b5b0a5"
+	// Verbatim format of journalctl --show-cursor on systemd 255 (lowercase).
+	lower := "Dec 29 08:59:55 dsh[3718677]: some log line\n-- cursor: " + want + "\n"
+	upper := "Dec 29 08:59:55 dsh[3718677]: some log line\n-- Cursor: " + want + "\n"
+	for name, out := range map[string]string{"lowercase systemd 255": lower, "capitalized": upper} {
+		if got := parseJournalCursor(out); got != want {
+			t.Fatalf("%s: parseJournalCursor() = %q, want %q", name, got, want)
+		}
 	}
-	if parseJournalCursor("no cursor here") != "" {
-		t.Fatal("output without a cursor line must yield an empty cursor")
+	if parseJournalCursor("no cursor here") != "" || parseJournalCursor("-- cursor: ") != "" {
+		t.Fatal("output without a cursor must yield an empty cursor")
+	}
+}
+
+func TestFetchLaunchURLAfterRefusesEmptyCursor(t *testing.T) {
+	// Must not touch wsl/journal at all, and must not return a stale token.
+	if got, err := FetchLaunchURLAfter(t.Context(), "Ubuntu", "dsh-web.service", ""); err == nil || got != "" {
+		t.Fatalf("FetchLaunchURLAfter with no cursor = (%q, %v), want an error and no URL", got, err)
 	}
 }

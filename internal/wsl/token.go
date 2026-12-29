@@ -65,7 +65,10 @@ var errNoLaunchURL = errors.New("未在 journal 中找到 dsh web: 启动 URL（
 // process prints its line; the lookup then retries until ctx ends.
 func FetchLaunchURLAfter(ctx context.Context, distro, service, cursor string) (string, error) {
 	if cursor == "" {
-		return FetchLaunchURL(ctx, distro, service)
+		// Never fall back to FetchLaunchURL here: right after a restart the
+		// last launch line in the journal is still the old process token,
+		// and navigating to it is what left the page unauthorized.
+		return "", errors.New("未获取到重启前的 journal 游标，无法确认新启动令牌")
 	}
 	if distro == "" {
 		distro = "Ubuntu"
@@ -73,29 +76,36 @@ func FetchLaunchURLAfter(ctx context.Context, distro, service, cursor string) (s
 	if service == "" {
 		service = "dsh-web.service"
 	}
+	// DSH prints its launch line well after the port answers (about 7 s after
+	// systemd "Started" on this host, 5 s after the port listens), and slower
+	// while plugins load. Poll until it appears, bounded by the caller ctx
+	// and a 45 s ceiling so a format change cannot stall a restart.
+	deadline := time.Now().Add(45 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
+	for {
 		found, err := fetchLaunchURLAfterOnce(ctx, distro, service, cursor)
 		if err == nil {
 			return found, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil || !errors.Is(err, errNoLaunchURL) {
-			break
+		if ctx.Err() != nil || !errors.Is(err, errNoLaunchURL) || !time.Now().Before(deadline) {
+			return "", lastErr
 		}
 		select {
-		case <-time.After(2 * time.Second):
+		case <-time.After(time.Second):
 		case <-ctx.Done():
+			return "", lastErr
 		}
 	}
-	return "", lastErr
 }
 
 func fetchLaunchURLAfterOnce(ctx context.Context, distro, service, cursor string) (string, error) {
-	// --after-cursor is inclusive: the entry it names is returned too. When
-	// the cursor sits on the old process's own `dsh web:` line, that line
-	// would come back and pose as the new token, so it is dropped here and
-	// only what the restart printed afterwards counts.
+	// --after-cursor is exclusive (verified on systemd 255): the entry the
+	// cursor names is not returned, only entries after it. Even a cursor
+	// sitting on the old process's own launch line cannot yield that token.
 	out, err := runWSL(ctx, "-d", distro, "-u", "root", "--",
 		"journalctl", "-u", service, "-b", "--no-pager", "--no-hostname",
 		"--after-cursor="+cursor, "-n", "5000")
@@ -112,8 +122,8 @@ func fetchLaunchURLAfterOnce(ctx context.Context, distro, service, cursor string
 
 // journalCursor returns the cursor of the unit's newest journal entry in
 // this boot, for FetchLaunchURLAfter. An empty string when the journal has
-// no entry yet (a first start), which makes FetchLaunchURLAfter accept any
-// entry: there is no older process whose token could be picked up.
+// cannot be read or has no entry yet, in which case FetchLaunchURLAfter
+// refuses to guess.
 func journalCursor(ctx context.Context, distro, service string) string {
 	if distro == "" {
 		distro = "Ubuntu"
@@ -132,13 +142,17 @@ func journalCursor(ctx context.Context, distro, service string) string {
 }
 
 // parseJournalCursor extracts the cursor from the last line journalctl
-// prints with --show-cursor, which reads `-- Cursor: <cursor>`.
+// prints with --show-cursor. The marker case varies by systemd version:
+// systemd 255 prints lowercase "-- cursor: ", older ones "-- Cursor: ".
 func parseJournalCursor(out string) string {
+	const marker = "-- cursor: "
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if rest, ok := strings.CutPrefix(line, "-- Cursor: "); ok {
-			return strings.TrimSpace(rest)
+		if len(line) >= len(marker) && strings.EqualFold(line[:len(marker)], marker) {
+			if cur := strings.TrimSpace(line[len(marker):]); strings.HasPrefix(cur, "s=") {
+				return cur
+			}
 		}
 	}
 	return ""
