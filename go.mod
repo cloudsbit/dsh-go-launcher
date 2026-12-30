@@ -3,7 +3,7 @@ module dsh-go-launcher
 go 1.27.3
 
 require (
-	github.com/egoist/mygo v1.0.0-beta.17
+	github.com/egoist/mygo v1.0.0-beta.19
 	golang.org/x/sys v0.50.0
 )
 
