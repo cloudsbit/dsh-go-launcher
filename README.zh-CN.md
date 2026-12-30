@@ -117,7 +117,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
 setfattr -x user.Zone.Identifier dist/dsh-launcher.exe 2>/dev/null || true
 ```
 
-注意：mygo 需要 Go 1.27.3 及以上。在默认的 `GOTOOLCHAIN=auto` 下，较旧的 `go` 第一次会自动下载该工具链；否则请从 go.dev 安装。如果希望 EXE 能立即被 Windows 看到，建议在 `/mnt/c/...` 下的目录中构建。如果你通过邮件、浏览器下载等会重新写入 Mark-of-the-Web 的方式传输 exe，在 Windows 上仍需要手动解除一次锁定。
+注意：mygo 需要 Go 1.27.3 及以上。在默认的 `GOTOOLCHAIN=auto` 下，较旧的 `go` 第一次会自动下载该工具链；否则请从 go.dev 安装。如果希望 EXE 能立即被 Windows 看到，建议在 `/mnt/c/...` 下的目录中构建。如果你通过邮件、浏览器下载、从 `\\wsl$` 拖出等会重新写入 Mark-of-the-Web 的方式传输 exe，那份副本会再次被标记：在 WSL 中对该副本执行 `make unblock EXE=/mnt/d/Apps/dsh-launcher.exe` 即可解除，或在 Windows 上手动解除一次锁定。
 
 ## Makefile 用法
 
@@ -130,6 +130,7 @@ Makefile 提供了常用构建与维护目标。运行 `make help` 可以查看�
 | `build` | 按当前 `GOOS`/`GOARCH` 构建到 `dist/`，可通过变量覆盖 | `make build`、`make GOOS=windows build` |
 | `windows` | 交叉编译 Windows amd64 GUI 可执行文件 `dist/dsh-launcher.exe`（WSL/Linux 下常用） | `make windows` |
 | `cross` | `windows` 的别名 | `make cross` |
+| `unblock` | 清除 `$(EXE)` 的 Windows Mark-of-the-Web（Zone.Identifier），即属性里的"解除锁定" | `make unblock EXE=/mnt/d/Apps/dsh-launcher.exe` |
 | `tidy` | 整理依赖，执行 `go mod tidy` | `make tidy` |
 | `fmt` | 格式化代码，执行 `go fmt ./...` | `make fmt` |
 | `vet` | 静态检查，执行 `go vet ./...`（按当前 `GOOS`/`GOARCH`） | `make vet` |

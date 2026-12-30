@@ -116,7 +116,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
 setfattr -x user.Zone.Identifier dist/dsh-launcher.exe 2>/dev/null || true
 ```
 
-Note: mygo needs Go 1.27.3 or newer. With `GOTOOLCHAIN=auto` (the default), an older `go` downloads it the first time; otherwise install Go from go.dev. Build from a directory under `/mnt/c/...` if you want the EXE immediately visible to Windows. If you copy the exe through a channel that re-applies Mark-of-the-Web (email, browser download), you will still need to unblock it once on Windows.
+Note: mygo needs Go 1.27.3 or newer. With `GOTOOLCHAIN=auto` (the default), an older `go` downloads it the first time; otherwise install Go from go.dev. Build from a directory under `/mnt/c/...` if you want the EXE immediately visible to Windows. If you copy the exe through a channel that re-applies Mark-of-the-Web (email, browser download, Explorer out of `\\wsl$`), the copy is marked again: point the same step at it from WSL, `make unblock EXE=/mnt/d/Apps/dsh-launcher.exe`, or unblock it once on Windows.
 
 ## First run
 

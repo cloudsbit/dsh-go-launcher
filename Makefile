@@ -55,24 +55,33 @@ windows: check
 
 cross: windows
 
-## Remove Windows Mark-of-the-Web (Zone.Identifier) from the built exe.
-# A file written by WSL into a Windows-visible path can inherit an alternate
-# data stream; clear it so Windows treats the exe as locally created and does
-# not show the "Unblock" checkbox / SmartScreen warning every time.
+## Remove Windows Mark-of-the-Web (Zone.Identifier) from $(EXE).
+# The stream is what makes Windows show the "Unblock" checkbox in the file's
+# properties and warn before running it. The build clears it from its own
+# output; a copy that reached Windows some other way (downloaded, mailed,
+# copied out of WSL with Explorer) is marked again, so point EXE at it:
+#
+#   make unblock EXE=/mnt/d/Apps/dsh-launcher.exe
 unblock:
 	@if [ -f "$(EXE)" ]; then \
-		case "$$(uname -s 2>/dev/null)" in \
-		  MINGW*|MSYS*|CYGWIN*) \
-			winpath="$$(cygpath -w "$(EXE)")"; \
-			powershell.exe -NoProfile -NonInteractive -Command \
-			  "Unblock-File -LiteralPath '$$winpath'" >/dev/null 2>&1 \
-			  || echo "note: could not unblock $(EXE) automatically" ;; \
-		  *) \
+		if cat -- "$(EXE):Zone.Identifier" >/dev/null 2>&1; then \
+			winpath="$$( { command -v cygpath >/dev/null 2>&1 && cygpath -w "$(EXE)"; } \
+				|| { command -v wslpath >/dev/null 2>&1 && wslpath -w "$(EXE)"; } || true)"; \
+			ps="$$(command -v powershell.exe 2>/dev/null \
+				|| echo /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)"; \
+			if [ -n "$$winpath" ] && [ -x "$$ps" ]; then \
+			  "$$ps" -NoProfile -NonInteractive -Command \
+			    "Unblock-File -LiteralPath '$$winpath'" >/dev/null 2>&1 || true; \
+			fi; \
+			rm -f -- "$(EXE):Zone.Identifier" 2>/dev/null || true; \
 			if command -v setfattr >/dev/null 2>&1; then \
 			  setfattr -x user.Zone.Identifier "$(EXE)" >/dev/null 2>&1 || true; \
 			fi; \
-			rm -f -- "$(EXE):Zone.Identifier" 2>/dev/null || true ;; \
-		esac; \
+		fi; \
+		if cat -- "$(EXE):Zone.Identifier" >/dev/null 2>&1; then \
+			echo "warning: $(EXE) is still blocked; in Windows run:"; \
+			echo "  Unblock-File -LiteralPath '$${winpath:-<the Windows path of $(EXE)>}'"; \
+		fi; \
 	fi
 
 tidy:
@@ -104,6 +113,7 @@ help:
 	@echo "  all (default)   check + build for current OS"
 	@echo "  build           build for \$$(GOOS)/\$$(GOARCH) into $(DIST)/"
 	@echo "  windows/cross   cross-compile Windows amd64 GUI exe"
+	@echo "  unblock         clear the Mark-of-the-Web of \$$(EXE)"
 	@echo "  tidy            go mod tidy"
 	@echo "  fmt             go fmt ./..."
 	@echo "  vet             go vet ./..."
