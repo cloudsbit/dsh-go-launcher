@@ -16,6 +16,7 @@ The window, tray and dialogs come from [mygo](https://github.com/egoist/mygo), a
 - Native title bar that follows the page's colour scheme (dark caption bar in dark mode).
 - Minimize, maximize/restore, close-to-tray (native window controls).
 - System tray, there from the first moment while WSL starts: a left click shows the window, and the menu rechecks the service, restarts it, opens the log, or exits (embedded tray icon).
+- "Check for Updates" in the tray menu compares the DSH installed in WSL with the releases published on GitHub, lists the newer ones in a dialog and under "Install Update"; choosing one runs `npm install -g @deepseek-ai/dsh@<version>` in WSL and offers to restart the service.
 - User zoom (Ctrl+wheel), touchpad pinch, swipe through history, and reload/zoom/print shortcuts on a menu bar that stays hidden until Alt is pressed.
 - Remembers window position, size and maximized state.
 - Single instance: launching the exe again brings the running window to the front.

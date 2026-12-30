@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"dsh-go-launcher/internal/config"
 	"dsh-go-launcher/internal/health"
 	"dsh-go-launcher/internal/platform"
+	"dsh-go-launcher/internal/update"
 	"dsh-go-launcher/internal/wsl"
 
 	"github.com/egoist/mygo"
@@ -38,6 +40,10 @@ const (
 	startingTooltip   = "DeepSeek Harness Launcher — 正在启动 DSH 服务…"
 	restartingTitle   = "正在重启 DSH 服务…"
 	restartingTooltip = "DeepSeek Harness Launcher — 正在重启 DSH 服务…"
+	checkingTitle     = "正在检查 DSH 更新…"
+	checkingTooltip   = "DeepSeek Harness Launcher — 正在检查 DSH 更新…"
+	updatingTitle     = "正在更新 DSH…"
+	updatingTooltip   = "DeepSeek Harness Launcher — 正在更新 DSH…"
 
 	// trayID names the tray icon from one launch to the next, and stateKey
 	// where mygo remembers the window's position, size and state
@@ -48,6 +54,10 @@ const (
 	// pageStartTimeout is how long a created window may show no sign of
 	// life from its page before the launcher reports WebView2 as broken.
 	pageStartTimeout = 30 * time.Second
+
+	// maxListedVersions caps what the dialog of a check lists; the tray
+	// menu still offers every newer version.
+	maxListedVersions = 10
 )
 
 // app holds what the tray actions and the startup goroutine share. Every
@@ -61,14 +71,23 @@ type app struct {
 	tray        *mygo.Tray
 	noTray      bool         // the tray could not be made: closing the window must close it
 	win         *mygo.Window // nil until the service is up, and once the window closed
-	menuItems   []*mygo.MenuItem
-	entryURL    string // the token-bearing URL; it never reaches the log or config.json
-	pageTitle   string // what the page last asked the caption to say
-	statusTitle string // non-empty while a tray action overrides the caption
-	dark        bool   // the scheme the page resolved
-	schemeKnown bool   // the page reported its scheme; OS theme changes must not win
+	items       trayItems
+	menuItems   []*mygo.MenuItem // the items a window enables once it exists
+	updates     []string         // newer DSH versions offered in the tray, newest first
+	entryURL    string           // the token-bearing URL; it never reaches the log or config.json
+	pageTitle   string           // what the page last asked the caption to say
+	statusTitle string           // non-empty while a tray action overrides the caption
+	dark        bool             // the scheme the page resolved
+	schemeKnown bool             // the page reported its scheme; OS theme changes must not win
 
 	serviceOp sync.Mutex // held while a tray service operation runs
+}
+
+// trayItems are the tray menu's own items. They are kept, and reused every
+// time the menu is built again with the versions a check found, because
+// their state (enabled, shown) lives in them.
+type trayItems struct {
+	show, recheck, restart, check, log, exit *mygo.MenuItem
 }
 
 func (a *app) window() *mygo.Window {
@@ -168,6 +187,16 @@ func (a *app) showError(message string) {
 		Type:    mygo.MessageError,
 		Title:   dialogTitle,
 		Message: caption,
+		Detail:  detail,
+	})
+}
+
+// showInfo shows an informational dialog and blocks until it is dismissed.
+func (a *app) showInfo(message, detail string) {
+	_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+		Type:    mygo.MessageInfo,
+		Title:   dialogTitle,
+		Message: message,
 		Detail:  detail,
 	})
 }
@@ -315,32 +344,39 @@ func (a *app) start() {
 }
 
 func (a *app) setupTray() {
-	show := &mygo.MenuItem{ID: "show", Label: "Show DSH", ToolTip: "Show the DSH window", Disabled: true}
-	recheck := &mygo.MenuItem{ID: "recheck", Label: "Recheck Service", ToolTip: "Reopen the DSH page to check the service status", Disabled: true}
-	restart := &mygo.MenuItem{ID: "restart", Label: "Restart DSH Service", ToolTip: "Restart the DSH service in WSL and reload the page", Disabled: true}
-	openLog := &mygo.MenuItem{ID: "log", Label: "Open Log", ToolTip: "Show the launcher log in Explorer"}
-	exit := &mygo.MenuItem{ID: "exit", Label: "Exit", ToolTip: "Quit the launcher"}
-	show.Click = func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }
-	recheck.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("recheck", a.recheckService) }
-	restart.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("restart", a.restartService) }
-	openLog.Click = func(*mygo.MenuItem, *mygo.Window) {
+	items := trayItems{
+		show:    &mygo.MenuItem{ID: "show", Label: "Show DSH", ToolTip: "Show the DSH window", Disabled: true},
+		recheck: &mygo.MenuItem{ID: "recheck", Label: "Recheck Service", ToolTip: "Reopen the DSH page to check the service status", Disabled: true},
+		restart: &mygo.MenuItem{ID: "restart", Label: "Restart DSH Service", ToolTip: "Restart the DSH service in WSL and reload the page", Disabled: true},
+		check:   &mygo.MenuItem{ID: "check", Label: "Check for Updates", ToolTip: "Look for a newer DSH release on GitHub"},
+		log:     &mygo.MenuItem{ID: "log", Label: "Open Log", ToolTip: "Show the launcher log in Explorer"},
+		exit:    &mygo.MenuItem{ID: "exit", Label: "Exit", ToolTip: "Quit the launcher"},
+	}
+	items.show.Click = func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }
+	items.recheck.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("recheck", a.recheckService) }
+	items.restart.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("restart", a.restartService) }
+	items.check.Click = func(*mygo.MenuItem, *mygo.Window) { a.runServiceOp("update-check", a.checkUpdates) }
+	items.log.Click = func(*mygo.MenuItem, *mygo.Window) {
 		go func() {
 			if err := mygo.Shell.RevealItem(platform.LogPath()); err != nil {
 				a.logger.Warnf("reveal log: %v", err)
 			}
 		}()
 	}
-	exit.Click = func(*mygo.MenuItem, *mygo.Window) {
+	items.exit.Click = func(*mygo.MenuItem, *mygo.Window) {
 		a.logger.Printf("tray requested exit")
 		mygo.App.Quit()
 	}
+	a.mu.Lock()
+	a.items = items
+	a.menuItems = []*mygo.MenuItem{items.show, items.recheck, items.restart}
+	a.mu.Unlock()
+
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:      trayID,
 		Icon:    trayIcon,
 		ToolTip: startingTooltip,
-		Menu: mygo.NewMenu([]*mygo.MenuItem{
-			show, recheck, restart, mygo.Separator(), openLog, mygo.Separator(), exit,
-		}),
+		Menu:    a.trayMenu(),
 	})
 	if err != nil {
 		// Without a tray icon the window is the only way out: closing it
@@ -354,8 +390,51 @@ func (a *app) setupTray() {
 	// A left click shows the window; the menu stays on the right click.
 	tray.OnClick(a.showWindow)
 	a.mu.Lock()
-	a.tray, a.menuItems = tray, []*mygo.MenuItem{show, recheck, restart}
+	a.tray = tray
 	a.mu.Unlock()
+}
+
+// trayMenu builds the tray menu from the launcher's own items and the newer
+// DSH versions a check found, which are installed with npm from a submenu.
+func (a *app) trayMenu() *mygo.Menu {
+	a.mu.Lock()
+	items, versions := a.items, a.updates
+	a.mu.Unlock()
+
+	menu := []*mygo.MenuItem{items.show, items.recheck, items.restart, mygo.Separator(), items.check}
+	if len(versions) > 0 {
+		sub := make([]*mygo.MenuItem, 0, len(versions))
+		for _, v := range versions {
+			sub = append(sub, &mygo.MenuItem{
+				ID:      "install-" + v,
+				Label:   v,
+				ToolTip: "npm install -g " + wsl.DSHPackage + "@" + v,
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					a.runServiceOp("update-install", func(ctx context.Context) { a.installUpdate(ctx, v) })
+				},
+			})
+		}
+		menu = append(menu, &mygo.MenuItem{
+			ID:      "install",
+			Label:   "Install Update",
+			ToolTip: "Install a newer DSH version in WSL with npm",
+			Submenu: sub,
+		})
+	}
+	menu = append(menu, mygo.Separator(), items.log, mygo.Separator(), items.exit)
+	return mygo.NewMenu(menu)
+}
+
+// setUpdates offers versions in the tray menu, newest first; none removes
+// the submenu again.
+func (a *app) setUpdates(versions []string) {
+	a.mu.Lock()
+	a.updates = versions
+	tray := a.tray
+	a.mu.Unlock()
+	if tray != nil {
+		tray.SetMenu(a.trayMenu())
+	}
 }
 
 // bootstrap starts the DSH service, waits for its web UI and opens the
@@ -673,4 +752,98 @@ func (a *app) restartService(parent context.Context) {
 	a.setEntryURL(entryURL)
 	a.navigate(entryURL)
 	a.logger.Printf("tray restart: service restarted, reloading")
+}
+
+// checkUpdates compares the DSH installed in WSL with the releases published
+// on GitHub and leaves the newer ones in the tray menu, where each of them
+// installs with npm.
+func (a *app) checkUpdates(parent context.Context) {
+	cfg := a.cfg
+	a.logger.Printf("tray requested update check")
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
+
+	done := a.setStatus(checkingTitle, checkingTooltip)
+	defer done()
+
+	current, err := wsl.InstalledDSHVersion(ctx, cfg.WSLDistro)
+	if err != nil {
+		a.logger.Warnf("tray update check: %v", err)
+		a.showError("读取 WSL 中已安装的 DSH 版本失败。\n\n" + err.Error())
+		return
+	}
+	releases, err := update.Fetch(ctx)
+	if err != nil {
+		a.logger.Warnf("tray update check: %v", err)
+		a.showError("检查 DSH 更新失败。\n\n" + err.Error())
+		return
+	}
+	newer, err := update.NewerThan(releases, current)
+	if err != nil {
+		a.logger.Warnf("tray update check: %v", err)
+		a.showError("检查 DSH 更新失败。\n\n" + err.Error())
+		return
+	}
+	if len(newer) == 0 {
+		a.logger.Printf("tray update check: %s is the newest version", current)
+		a.setUpdates(nil)
+		a.showInfo("DSH 已是最新版本。", "当前版本: "+current)
+		return
+	}
+
+	versions := make([]string, len(newer))
+	for i, r := range newer {
+		versions[i] = r.Version
+	}
+	a.setUpdates(versions)
+	a.logger.Printf("tray update check: %d version(s) newer than %s", len(versions), current)
+
+	listed := versions
+	detail := "当前版本: " + current + "\n\n可更新的版本（从新到旧）:\n"
+	if len(listed) > maxListedVersions {
+		detail += strings.Join(listed[:maxListedVersions], "\n") +
+			fmt.Sprintf("\n… 另有 %d 个版本", len(listed)-maxListedVersions)
+	} else {
+		detail += strings.Join(listed, "\n")
+	}
+	detail += "\n\n在托盘菜单 “Install Update” 中选择版本，将执行:\nnpm install -g " +
+		wsl.DSHPackage + "@<版本>"
+	a.showInfo("发现新的 DSH 版本。", detail)
+}
+
+// installUpdate installs a version of DSH in WSL with npm and offers to
+// restart the service, which is what makes the new binary serve.
+func (a *app) installUpdate(parent context.Context, version string) {
+	cfg := a.cfg
+	a.logger.Printf("tray requested update to %s", version)
+	// npm downloads and unpacks a whole release: generous, but a hung
+	// wsl.exe must not pin the action forever.
+	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
+	defer cancel()
+
+	done := a.setStatus(updatingTitle, updatingTooltip)
+	defer done()
+
+	if _, err := wsl.InstallDSH(ctx, cfg.WSLDistro, version); err != nil {
+		a.logger.Warnf("tray update: installing %s failed: %v", version, err)
+		a.showError("更新 DSH 失败。\n\n" + err.Error())
+		return
+	}
+	a.logger.Printf("tray update: installed %s", version)
+	// The submenu was built from the version installed before this one.
+	a.setUpdates(nil)
+
+	res, err := mygo.Dialog.Message(mygo.MessageOptions{
+		Type:          mygo.MessageQuestion,
+		Title:         dialogTitle,
+		Message:       "DSH 已更新到 " + version,
+		Detail:        "重启 DSH 服务后才会使用新版本。",
+		Buttons:       []string{"立即重启", "稍后"},
+		DefaultButton: 0,
+		CancelButton:  1,
+	})
+	if err != nil || res.Button != 0 {
+		return
+	}
+	a.restartService(ctx)
 }
