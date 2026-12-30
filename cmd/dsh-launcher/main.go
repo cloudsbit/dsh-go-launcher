@@ -77,6 +77,7 @@ type app struct {
 	entryURL    string           // the token-bearing URL; it never reaches the log or config.json
 	pageTitle   string           // what the page last asked the caption to say
 	statusTitle string           // non-empty while a tray action overrides the caption
+	dshVersion  string           // the version of the DSH installed in WSL, shown in the caption
 	dark        bool             // the scheme the page resolved
 	schemeKnown bool             // the page reported its scheme; OS theme changes must not win
 
@@ -160,12 +161,46 @@ func (a *app) setStatus(title, tooltip string) func() {
 	a.setToolTip(tooltip)
 	return func() {
 		a.mu.Lock()
-		a.statusTitle, title = "", a.pageTitle
+		a.statusTitle = ""
 		a.mu.Unlock()
 		if w := a.window(); w != nil {
-			w.SetTitle(title)
+			w.SetTitle(a.pageCaption())
 		}
 		a.setToolTip(trayTooltip)
+	}
+}
+
+// pageCaption is what the window caption shows while no tray action
+// overrides it: the page's own title with the version of the DSH installed
+// in WSL after it.
+func (a *app) pageCaption() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.dshVersion == "" {
+		return a.pageTitle
+	}
+	return a.pageTitle + " " + a.dshVersion
+}
+
+// refreshVersion reads the version of the DSH installed in WSL and shows it
+// in the window caption. A version that cannot be read leaves the caption
+// as the page's own title.
+func (a *app) refreshVersion(ctx context.Context) {
+	version, err := wsl.InstalledDSHVersion(ctx, a.cfg.WSLDistro)
+	if err != nil {
+		a.logger.Warnf("dsh version: %v", err)
+		return
+	}
+	a.logger.Printf("dsh version: %s", version)
+	a.mu.Lock()
+	a.dshVersion = "v" + strings.TrimPrefix(version, "v")
+	status := a.statusTitle
+	a.mu.Unlock()
+	if status != "" {
+		return // a tray action owns the caption; its restore shows the version
+	}
+	if w := a.window(); w != nil {
+		w.SetTitle(a.pageCaption())
 	}
 }
 
@@ -477,6 +512,14 @@ func (a *app) bootstrap() {
 	}
 	a.setEntryURL(entryURL)
 
+	// The caption names the version serving the page. Reading it can fail
+	// (npm missing, a slow WSL) and must not hold the window back.
+	go func() {
+		versionCtx, cancelVersion := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelVersion()
+		a.refreshVersion(versionCtx)
+	}()
+
 	// On the main thread, in one turn: the listeners must be in place
 	// before the page can report anything.
 	mygo.RunOnMain(func() { a.openWindow(entryURL) })
@@ -491,7 +534,7 @@ func (a *app) openWindow(entryURL string) {
 		devtools = mygo.DevToolsEnabled
 	}
 	opts := mygo.WindowOptions{
-		Title:  windowTitle,
+		Title:  a.pageCaption(),
 		URL:    entryURL,
 		Width:  cfg.Window.Width,
 		Height: cfg.Window.Height,
@@ -604,12 +647,20 @@ func (a *app) openWindow(entryURL string) {
 	})
 	page.OnPageTitleUpdated(func(e *mygo.TitleEvent) {
 		a.mu.Lock()
-		defer a.mu.Unlock()
 		if e.Title != "" {
 			a.pageTitle = e.Title
 		}
-		if a.statusTitle != "" {
+		status := a.statusTitle
+		a.mu.Unlock()
+		if status != "" {
 			e.PreventDefault()
+			return
+		}
+		// The caption carries the installed version, which the page's own
+		// title does not, so the launcher applies it instead of mygo.
+		if caption := a.pageCaption(); caption != e.Title {
+			e.PreventDefault()
+			w.SetTitle(caption)
 		}
 	})
 	page.OnDidNavigate(func(string) { live() })
@@ -832,6 +883,7 @@ func (a *app) installUpdate(parent context.Context, version string) {
 	a.logger.Printf("tray update: installed %s", version)
 	// The submenu was built from the version installed before this one.
 	a.setUpdates(nil)
+	a.refreshVersion(ctx)
 
 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
 		Type:          mygo.MessageQuestion,
