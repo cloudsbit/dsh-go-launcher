@@ -36,9 +36,12 @@ func FetchLaunchURL(ctx context.Context, distro, service string) (string, error)
 
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		found, err := fetchLaunchURLOnce(lookupCtx, distro, service)
+		out, err := fetchLaunchLines(lookupCtx, distro, service)
 		if err == nil {
-			return found, nil
+			if found, ok := parseLaunchURL(out); ok {
+				return found, nil
+			}
+			err = errNoLaunchURL
 		}
 		lastErr = err
 		// Right after a restart the health check can pass a beat before the
@@ -52,6 +55,73 @@ func FetchLaunchURL(ctx context.Context, distro, service string) (string, error)
 		}
 	}
 	return "", lastErr
+}
+
+// DistroNow returns the distro's own clock in the form journalctl's --since
+// takes. A caller that is about to restart the service reads it first and
+// hands it to FetchLaunchURLSince: the Windows clock can drift from the
+// distro's after a suspend, and it is the distro's that journalctl compares
+// against.
+func DistroNow(ctx context.Context, distro string) (string, error) {
+	if distro == "" {
+		distro = "Ubuntu"
+	}
+	nowCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := runWSL(nowCtx, "-d", distro, "-u", "root", "--", "date", "-Is")
+	if err != nil {
+		return "", fmt.Errorf("读取 WSL 时间失败: %w", err)
+	}
+	return out, nil
+}
+
+// FetchLaunchURLSince returns the last launch URL printed after since, the
+// distro's clock as DistroNow reported it just before a restart: the restarted
+// process prints its own token, and every line of the process it replaced is
+// older. It polls until the line appears or ctx ends.
+func FetchLaunchURLSince(ctx context.Context, distro, service, since string) (string, error) {
+	if since == "" {
+		return "", errors.New("未获取到重启前的时间，无法确认新启动令牌")
+	}
+	if distro == "" {
+		distro = "Ubuntu"
+	}
+	if service == "" {
+		service = "dsh-web.service"
+	}
+	// DSH prints its launch line well after the port answers (about 7 s after
+	// systemd "Started" on this host), and slower while plugins load. Poll
+	// until it appears, bounded by the caller ctx and a 45 s ceiling.
+	deadline := time.Now().Add(45 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var lastErr error
+	for {
+		out, err := runWSL(ctx, "-d", distro, "-u", "root", "--",
+			"journalctl", "-u", service, "-b", "--no-pager", "--no-hostname",
+			"--since", since, "--grep", "dsh web:", "-n", "200")
+		if err == nil {
+			if found, ok := parseLaunchURL(out); ok {
+				return found, nil
+			}
+			err = errNoLaunchURL
+		} else {
+			// Do not echo `out`: it contains the token.
+			err = fmt.Errorf("读取 dsh-web 启动日志失败: %w", err)
+		}
+		lastErr = err
+		// A wsl.exe session can drop while systemd restarts the unit, so a
+		// failed read is retried as well, until the deadline.
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return "", lastErr
+		}
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return "", lastErr
+		}
+	}
 }
 
 // errNoLaunchURL marks a successful journal read that contained no token line,
@@ -91,7 +161,9 @@ func FetchLaunchURLAfter(ctx context.Context, distro, service, cursor string) (s
 			return found, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil || !errors.Is(err, errNoLaunchURL) || !time.Now().Before(deadline) {
+		// A wsl.exe session can drop while systemd restarts the unit, so a
+		// failed read is retried as well, until the deadline.
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return "", lastErr
 		}
 		select {
@@ -158,23 +230,28 @@ func parseJournalCursor(out string) string {
 	return ""
 }
 
-func fetchLaunchURLOnce(ctx context.Context, distro, service string) (string, error) {
-	// journalctl is local to the WSL distro; run as root to read the service
-	// journal. -b confines the search to this boot so we never pick up a token
-	// from a previous process. --no-hostname keeps the format predictable, and
-	// the generous -n keeps a chatty service from pushing the token line out of
-	// the window before the launcher gets to read it.
+// fetchLaunchLines reads the unit's journal entries that carry a launch URL,
+// oldest first. journalctl is local to the WSL distro; run as root to read the
+// service journal, and -b confines the search to this boot so a token from a
+// previous boot is never picked up.
+//
+// --grep makes journalctl search the whole boot for the line and then keep the
+// last few matches, so a chatty service cannot push the launch line out of
+// reach, as it does with a plain -n window. A systemd without --grep, or a
+// journal that cannot be searched, falls back to that window.
+func fetchLaunchLines(ctx context.Context, distro, service string) (string, error) {
 	out, err := runWSL(ctx, "-d", distro, "-u", "root", "--",
-		"journalctl", "-u", service, "-b", "--no-pager", "--no-hostname", "-n", "5000")
+		"journalctl", "-u", service, "-b", "--no-pager", "--no-hostname",
+		"--grep", "dsh web:", "-n", "200")
+	if err != nil {
+		out, err = runWSL(ctx, "-d", distro, "-u", "root", "--",
+			"journalctl", "-u", service, "-b", "--no-pager", "--no-hostname", "-n", "5000")
+	}
 	if err != nil {
 		// Do not echo `out`: it contains the token.
 		return "", fmt.Errorf("读取 dsh-web 启动日志失败: %w", err)
 	}
-	found, ok := parseLaunchURL(out)
-	if !ok {
-		return "", errNoLaunchURL
-	}
-	return found, nil
+	return out, nil
 }
 
 // parseLaunchURL extracts the last valid `dsh web:` URL carrying a token from

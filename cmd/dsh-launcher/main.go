@@ -772,6 +772,13 @@ func (a *app) restartService(parent context.Context) {
 	done := a.setStatus(restartingTitle, restartingTooltip)
 	defer done()
 
+	// Read before anything is sent to systemd: the restarted process prints
+	// its own launch token, and only a line newer than this can be its.
+	since, sinceErr := wsl.DistroNow(ctx, cfg.WSLDistro)
+	if sinceErr != nil {
+		a.logger.Warnf("tray restart: %v", sinceErr)
+	}
+
 	cursor, err := wsl.RestartServiceSince(ctx, cfg.WSLDistro, cfg.ServiceName)
 	if errors.Is(err, wsl.ErrRestartUnverified) {
 		// systemd lost the session with wsl.exe before answering. Reloading
@@ -790,19 +797,34 @@ func (a *app) restartService(parent context.Context) {
 	}
 
 	// The restarted process prints a fresh launch token; the one captured
-	// before no longer authenticates. Only a line printed after the restart is
-	// accepted: the port answers before the new process logs, and the last
-	// line of the journal is then still the old process's, which leaves the
-	// page at "unauthorized" until the user reloads by hand.
+	// before no longer authenticates, and the port answers before the new
+	// process logs, so a plain "last line of the journal" read would still
+	// find the old process's token and leave the page at "unauthorized".
 	entryURL := cfg.URL
-	if tokenURL, err := wsl.FetchLaunchURLAfter(ctx, cfg.WSLDistro, cfg.ServiceName, cursor); err != nil {
-		a.logger.Warnf("tray restart: could not obtain launch token URL; opening the plain URL: %v", err)
+	if tokenURL, err := a.launchURLAfterRestart(ctx, since, cursor); err != nil {
+		a.logger.Warnf("tray restart: could not obtain launch token URL: %v", err)
+		a.showError("DSH 服务已重启，但没能读到新的启动令牌，页面会显示 unauthorized。\n\n" +
+			err.Error() + "\n\n可在托盘菜单执行 “Recheck Service” 重试。")
 	} else {
 		entryURL = tokenURL
 	}
 	a.setEntryURL(entryURL)
 	a.navigate(entryURL)
 	a.logger.Printf("tray restart: service restarted, reloading")
+}
+
+// launchURLAfterRestart returns the launch URL the restarted process printed.
+// The distro's clock, read before the restart, is what tells its line from the
+// lines of the process it replaced; the journal cursor read before the restart
+// is the fallback for when that read failed.
+func (a *app) launchURLAfterRestart(ctx context.Context, since, cursor string) (string, error) {
+	cfg := a.cfg
+	if u, err := wsl.FetchLaunchURLSince(ctx, cfg.WSLDistro, cfg.ServiceName, since); err == nil {
+		return u, nil
+	} else {
+		a.logger.Warnf("tray restart: launch URL since %s: %v", since, err)
+	}
+	return wsl.FetchLaunchURLAfter(ctx, cfg.WSLDistro, cfg.ServiceName, cursor)
 }
 
 // checkUpdates compares the DSH installed in WSL with the releases published
